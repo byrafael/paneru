@@ -1,11 +1,16 @@
+mod consume_expel;
+mod desktop_mock;
 mod display;
+mod drag;
 mod focus_or_virtual;
 mod fullscreen_workspace;
 mod harness;
 mod interaction;
 mod mocks;
 mod mouse_focus;
+mod mouse_warp;
 mod session_restore;
+mod setups;
 mod state;
 mod tabbed_display;
 mod tabs;
