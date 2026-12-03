@@ -236,6 +236,7 @@ fn swipe(delta: f64, fingers: usize) -> Event {
         delta,
         fingers,
         distance_cm: delta * 3.0,
+        elapsed_secs: Some(0.02),
     }
 }
 

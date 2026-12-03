@@ -15,12 +15,13 @@ use std::{
     time::Duration,
 };
 use stdext::function_name;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use self::decorations::{
     BorderRadiusOption, DescriptorStyle, IndicatorFormat, IndicatorStyle, MenubarOrientation,
 };
 use self::swipe::SwipeGestureDirection;
+use crate::tab_indicator::TabIndicatorPosition;
 
 #[cfg(test)]
 use crate::commands::{MoveFocus, Operation, ResizeDirection};
@@ -41,10 +42,10 @@ pub mod snippet;
 pub mod swipe;
 
 /// A `LazyLock` that determines the path to the application's configuration file.
-/// It checks the `PANERU_CONFIG` environment variable first, then standard XDG locations and user home directory.
-/// If no configuration file is found, a minimal one is created in the user's
-/// XDG configuration directory so a fresh app installation can start with the
-/// built-in defaults.
+/// When `PANERU_CONFIG` is set, it uses only that path. Otherwise it checks the user home directory, then standard XDG locations.
+/// If no configuration file is found, a minimal one is created at
+/// `$PANERU_CONFIG`, or else in the user's XDG configuration directory, so a
+/// fresh app installation can start with the built-in defaults.
 /// The TOML configuration file, if there is one to use. `None` when an
 /// `init.lua` exists, since a script disables the TOML entirely (see
 /// [`Config::defaults`]).
@@ -70,8 +71,17 @@ pub static CONFIGURATION_FILE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 });
 
 const DEFAULT_CONFIGURATION: &str = "# Paneru configuration\n\n[options]\n\n[bindings]\n";
+// The documented 0.1–2.0 range predates normalized touch deltas; scale the
+// resolved value once so every swipe consumer sees the same calibration.
+pub(crate) const SWIPE_SENSITIVITY_CALIBRATION: f64 = 5.0;
+// The configured 1–10 range predates the current time-based inertia. Map it
+// to a stronger per-second decay rate while keeping the control linear.
+const SWIPE_DECELERATION_CALIBRATION: f64 = 2.0;
 
 fn default_configuration_file() -> std::io::Result<PathBuf> {
+    if let Some(path) = explicit_configuration_file() {
+        return Ok(path);
+    }
     let config_home = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
@@ -97,7 +107,9 @@ fn create_configuration_file_at(path: &Path) -> std::io::Result<bool> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(ErrorKind::InvalidInput, "configuration path has no parent")
     })?;
-    create_dir_all(parent)?;
+    if !parent.as_os_str().is_empty() {
+        create_dir_all(parent)?;
+    }
 
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
@@ -109,19 +121,18 @@ fn create_configuration_file_at(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+fn explicit_configuration_file() -> Option<PathBuf> {
+    env::var_os("PANERU_CONFIG")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Finds the first existing configuration file from supported locations.
 /// Unlike [`CONFIGURATION_FILE`], this does not panic when no file is found.
+/// When `$PANERU_CONFIG` is set, only that path is checked.
 pub fn discover_configuration_file() -> Option<PathBuf> {
-    if let Ok(path_str) = env::var("PANERU_CONFIG") {
-        let path = PathBuf::from(path_str);
-        if path.exists() {
-            return Some(path);
-        }
-        warn!(
-            "{}: $PANERU_CONFIG is set to {}, but the file does not exist. Falling back to default locations.",
-            function_name!(),
-            path.display()
-        );
+    if let Some(path) = explicit_configuration_file() {
+        return path.exists().then_some(path);
     }
 
     let standard_paths = [
@@ -179,8 +190,9 @@ fn default_lua_file() -> std::io::Result<PathBuf> {
     Ok(config_home.join("paneru").join("init.lua"))
 }
 
-/// Finds the first existing Lua init script from supported locations, mirroring
-/// [`discover_configuration_file`]. Honors `$PANERU_LUA` first.
+/// Finds the first existing Lua init script from supported locations.
+/// Honors `$PANERU_LUA` first, falling back to `$HOME/.paneru.lua` and XDG
+/// locations if it does not exist.
 #[cfg(feature = "lua")]
 pub fn discover_lua_file() -> Option<PathBuf> {
     if let Ok(path_str) = env::var("PANERU_LUA") {
@@ -188,7 +200,7 @@ pub fn discover_lua_file() -> Option<PathBuf> {
         if path.exists() {
             return Some(path);
         }
-        warn!(
+        tracing::warn!(
             "{}: $PANERU_LUA is set to {}, but the file does not exist. Falling back to default locations.",
             function_name!(),
             path.display()
@@ -212,15 +224,15 @@ pub fn discover_lua_file() -> Option<PathBuf> {
 /// Returns the path to the Lua init script, creating a default one at the XDG
 /// location if none exists.
 ///
-/// Returns `Ok(None)` instead if a `paneru.toml` already exists: planting a
-/// script beside an existing TOML would silently override it (see
-/// [`CONFIGURATION_FILE`]).
+/// Returns `Ok(None)` instead if a `paneru.toml` already exists or
+/// `$PANERU_CONFIG` names one: planting a script beside a TOML would silently
+/// override it (see [`CONFIGURATION_FILE`]).
 #[cfg(feature = "lua")]
 pub fn ensure_lua_file() -> std::io::Result<Option<PathBuf>> {
     if let Some(path) = discover_lua_file() {
         return Ok(Some(path));
     }
-    if let Some(toml) = discover_configuration_file() {
+    if let Some(toml) = discover_configuration_file().or_else(explicit_configuration_file) {
         info!(
             "{}: {} is the active configuration; not creating a default init.lua",
             function_name!(),
@@ -240,7 +252,9 @@ fn create_lua_file_at(path: &Path) -> std::io::Result<bool> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(ErrorKind::InvalidInput, "Lua script path has no parent")
     })?;
-    create_dir_all(parent)?;
+    if !parent.as_os_str().is_empty() {
+        create_dir_all(parent)?;
+    }
 
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
@@ -435,6 +449,15 @@ impl Config {
     /// # Returns
     ///
     /// A `Vec<WindowParams>` containing all matching window rules.
+    /// Whether any configured `[windows.<rule>]` specifies a `desktop` placement target.
+    #[must_use]
+    pub fn has_desktop_window_rules(&self) -> bool {
+        self.inner()
+            .windows
+            .as_ref()
+            .is_some_and(|windows| windows.values().any(|params| params.desktop.is_some()))
+    }
+
     pub fn find_window_properties(
         &self,
         title: &str,
@@ -468,12 +491,7 @@ impl Config {
     /// process be forcibly managed even when macOS reports it as unobservable.
     pub fn should_force_manage_process(&self, process: &dyn ProcessApi) -> bool {
         self.inner().windows.as_ref().is_some_and(|windows| {
-            let Some(bundle_id) = process
-                .application()
-                .as_ref()
-                .and_then(|app| app.bundleIdentifier())
-                .map(|id| id.to_string())
-            else {
+            let Some(bundle_id) = process.bundle_id() else {
                 return false;
             };
             windows.values().any(|params| {
@@ -563,6 +581,7 @@ impl Config {
             .filter(|fingers| *fingers >= 3)
     }
 
+    #[cfg(any(feature = "lua", test))]
     pub fn swipe_gesture_page_distance_cm(&self) -> f64 {
         self.inner()
             .swipe
@@ -600,6 +619,43 @@ impl Config {
         let distance_cm = gesture.and_then(|g| g.page_distance_cm).unwrap_or(2.0);
         let haptics = gesture.and_then(|g| g.haptics).unwrap_or(true);
         (paging, fingers, direction, distance_cm, haptics)
+    }
+
+    /// Finger count for the overview gesture, if enabled and distinct from
+    /// the window-swipe count.
+    pub fn overview_gesture_fingers(&self) -> Option<usize> {
+        let config = self.inner();
+        config
+            .swipe
+            .as_ref()
+            .and_then(|swipe| swipe.gesture.as_ref())
+            .and_then(|gesture| gesture.overview_fingers)
+            .filter(|fingers| {
+                *fingers >= 3
+                    && Some(*fingers) != self.swipe_gesture_fingers()
+                    && Some(*fingers) != self.swipe_workspace_fingers()
+                    && Some(*fingers) != self.swipe_display_fingers()
+            })
+    }
+
+    /// Most windows streaming live in the overview at once.
+    pub fn overview_live_previews(&self) -> usize {
+        self.inner()
+            .overview
+            .as_ref()
+            .and_then(|o| o.live_previews)
+            .unwrap_or(4)
+    }
+
+    /// See [`OverviewOptions::live_margin`].
+    pub fn overview_live_margin(&self) -> f64 {
+        self.inner()
+            .overview
+            .as_ref()
+            .and_then(|o| o.live_margin)
+            .filter(|m| m.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0)
     }
 
     pub fn swipe_vertical(&self) -> bool {
@@ -734,6 +790,72 @@ impl Config {
         self.options().menubar_height.map(i32::from)
     }
 
+    pub fn tab_indicator_enabled(&self) -> bool {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .and_then(|tab_indicator| tab_indicator.enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn tab_indicator_position(&self) -> TabIndicatorPosition {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .and_then(|tab_indicator| tab_indicator.position)
+            .unwrap_or_default()
+    }
+
+    pub fn tab_indicator_width(&self) -> f64 {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .and_then(|tab_indicator| tab_indicator.width)
+            .unwrap_or(6.0)
+            .max(0.0)
+    }
+
+    pub fn tab_indicator_gap(&self) -> f64 {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .and_then(|tab_indicator| tab_indicator.gap)
+            .unwrap_or(4.0)
+            .max(0.0)
+    }
+
+    pub fn tab_indicator_segment_gap(&self) -> f64 {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .and_then(|tab_indicator| tab_indicator.segment_gap)
+            .unwrap_or(2.0)
+            .max(0.0)
+    }
+
+    pub fn tab_indicator_active_color(&self) -> (f64, f64, f64) {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .and_then(|tab_indicator| tab_indicator.active_color.as_deref())
+            .map_or((0.353, 0.784, 0.980), parse_hex_color)
+    }
+
+    pub fn tab_indicator_inactive_color(&self) -> (f64, f64, f64) {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.tab_indicator.as_ref())
+            .and_then(|tab_indicator| tab_indicator.inactive_color.as_deref())
+            .map_or((0.4, 0.4, 0.4), parse_hex_color)
+    }
+
     pub fn swipe_sensitivity(&self) -> f64 {
         let config = self.inner();
         config
@@ -743,6 +865,7 @@ impl Config {
             .or(config.options.swipe_sensitivity)
             .unwrap_or(0.35)
             .clamp(0.1, 2.0)
+            * SWIPE_SENSITIVITY_CALIBRATION
     }
 
     pub fn continuous_swipe(&self) -> bool {
@@ -788,6 +911,7 @@ impl Config {
             .or(config.options.swipe_deceleration)
             .unwrap_or(4.0)
             .clamp(1.0, 10.0)
+            * SWIPE_DECELERATION_CALIBRATION
     }
 
     pub fn mouse_resize_modifier(&self) -> Option<Modifiers> {
@@ -893,6 +1017,15 @@ impl Config {
         self.options().window_resize_cycle.unwrap_or(true)
     }
 
+    /// The share of the viewport that one step resize adds or removes: the
+    /// option when it is above 0 and at most 1, otherwise 0.05.
+    pub fn window_resize_step(&self) -> f64 {
+        self.options()
+            .window_resize_step
+            .filter(|step| step.is_finite() && *step > 0.0 && *step <= 1.0)
+            .unwrap_or(0.05)
+    }
+
     pub fn auto_center(&self) -> bool {
         self.options().auto_center.is_some_and(|center| center)
     }
@@ -923,6 +1056,18 @@ impl Config {
 
     pub fn horizontal_mouse_warp_offset(&self) -> i32 {
         self.options().horizontal_mouse_warp_offset.unwrap_or(0)
+    }
+
+    pub fn horizontal_mouse_warp_lowest_below(&self) -> bool {
+        self.options()
+            .horizontal_mouse_warp_lowest_below
+            .is_some_and(|below| below)
+    }
+
+    pub fn remember_display_setups(&self) -> bool {
+        self.options()
+            .remember_display_setups
+            .is_some_and(|remember| remember)
     }
 
     pub fn reap_empty_workspaces(&self) -> bool {
@@ -1205,10 +1350,14 @@ impl OneOrMore {
         }
     }
 
-    fn all_mut(&mut self) -> Vec<&mut Keybinding> {
+    fn retain(&mut self, mut keep: impl FnMut(&mut Keybinding) -> bool) {
         match self {
-            OneOrMore::Single(one) => vec![one],
-            OneOrMore::Multiple(many) => many.iter_mut().collect::<Vec<_>>(),
+            OneOrMore::Single(one) => {
+                if !keep(one) {
+                    *self = OneOrMore::Multiple(Vec::new());
+                }
+            }
+            OneOrMore::Multiple(many) => many.retain_mut(keep),
         }
     }
 }
@@ -1228,6 +1377,20 @@ struct InnerConfig {
     swipe: Option<swipe::SwipeOptions>,
     padding: Option<padding::PaddingOptions>,
     restore: Option<RestoreOptions>,
+    overview: Option<OverviewOptions>,
+}
+
+/// `[overview]`: the niri-style overview.
+#[derive(Deserialize, Debug, Default, Clone)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub struct OverviewOptions {
+    /// How many windows show live (streamed) previews at once; the others
+    /// show snapshots. 0 turns live previews off. Default: 4.
+    pub live_previews: Option<usize>,
+    /// How far past the screen edge (as a fraction of the display height)
+    /// a card keeps streaming, so cards scrolled just out of view don't
+    /// stop and restart. Default: 0.
+    pub live_margin: Option<f64>,
 }
 
 impl InnerConfig {
@@ -1260,7 +1423,7 @@ impl InnerConfig {
             return Ok(config);
         }
 
-        let virtual_keys = generate_virtual_keymap();
+        let virtual_keys = keymap_for_config_parsing();
         Self::parse_config_with_virtual_keys(input, &virtual_keys)
     }
 
@@ -1272,16 +1435,21 @@ impl InnerConfig {
 
         for (command, bindings) in &mut config.bindings {
             let argv = command.split('_').collect::<Vec<_>>();
-            for binding in bindings.all_mut() {
-                binding.command = parse_command(&argv)?;
-
+            let parsed = parse_command(&argv)?;
+            let fn_name = function_name!();
+            // An unresolved binding keeps the deserialized code 0, which is
+            // the A key, so it must go.
+            bindings.retain(|binding| {
                 if let Some(code) = keycode_for_key_name(&binding.key, virtual_keys) {
                     binding.code = code;
+                    binding.command = parsed.clone();
                     info!("bind: {binding:?}");
+                    true
                 } else {
-                    error!("{}: invalid key '{}'", function_name!(), &binding.key);
+                    error!("{fn_name}: invalid key '{}'", &binding.key);
+                    false
                 }
-            }
+            });
         }
 
         // Resolve passthrough keybinding strings into (keycode, modifiers) pairs.
@@ -1346,6 +1514,8 @@ pub struct MainOptions {
     /// higher or lower than the laptop). When warping downward (target below
     /// source) the offset is added; when warping upward, subtracted.
     pub horizontal_mouse_warp_offset: Option<i32>,
+    /// Puts the lowest display below the warp row instead of in it.
+    pub horizontal_mouse_warp_lowest_below: Option<bool>,
     /// A list of preset column widths (as ratios) used for resizing windows.
     #[serde(default = "default_preset_column_widths")]
     pub preset_column_widths: Vec<f64>,
@@ -1407,9 +1577,17 @@ pub struct MainOptions {
     /// Default: true (cycles). Set to false to stop at the limits.
     pub window_resize_cycle: Option<bool>,
 
+    /// The share of the viewport width or height (0.0-1.0) that the step
+    /// resize commands add or remove. Default: 0.05.
+    pub window_resize_step: Option<f64>,
+
     /// If enabled, an empty virtual workspace will be removed.
     /// Default: true.
     pub reap_empty_workspaces: Option<bool>,
+
+    /// Remembers the layout of each display setup and restores it when that setup returns.
+    /// Default: false.
+    pub remember_display_setups: Option<bool>,
 
     /// Disable detection of native macOS tabs. When set, newly-spawned windows are
     /// never auto-merged into a tab group with an existing same-app sibling.
@@ -1560,6 +1738,100 @@ width = 0.5
     assert_eq!(width.ratio(Some(0.25)), 0.5);
 }
 
+#[test]
+fn test_window_desktop_rule_config() {
+    let config = Config::try_from(
+        r#"
+[windows.slack]
+title = "Slack"
+desktop = 2
+
+[windows.pip]
+title = "PiP"
+desktop = "all"
+"#,
+    )
+    .expect("desktop window rules parse");
+
+    let slack = config.find_window_properties("Slack", "", None, None);
+    assert_eq!(
+        slack[0].desktop,
+        Some(DesktopRuleTarget::Number(
+            std::num::NonZeroU32::new(2).unwrap()
+        ))
+    );
+    let pip = config.find_window_properties("PiP", "", None, None);
+    assert_eq!(pip[0].desktop, Some(DesktopRuleTarget::All));
+
+    assert!(
+        Config::try_from("[windows.bad]\ntitle = \".*\"\ndesktop = 0\n").is_err(),
+        "desktop = 0 must be rejected"
+    );
+    assert!(
+        Config::try_from("[windows.bad]\ntitle = \".*\"\ndesktop = \"current\"\n").is_err(),
+        "unknown desktop string must be rejected"
+    );
+}
+
+/// Target Desktop placement in a `[windows.<rule>]` entry (`desktop = 2` or `desktop = "all"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopRuleTarget {
+    Number(std::num::NonZeroU32),
+    All,
+}
+
+impl<'de> Deserialize<'de> for DesktopRuleTarget {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DesktopRuleVisitor;
+
+        impl de::Visitor<'_> for DesktopRuleVisitor {
+            type Value = DesktopRuleTarget;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a 1-based desktop integer (>= 1) or \"all\"")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                u32::try_from(v)
+                    .ok()
+                    .and_then(std::num::NonZeroU32::new)
+                    .map(DesktopRuleTarget::Number)
+                    .ok_or_else(|| E::custom("desktop number must be >= 1"))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                u64::try_from(v)
+                    .ok()
+                    .ok_or_else(|| E::custom("desktop number must be >= 1"))
+                    .and_then(|u| self.visit_u64(u))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                if v.is_finite() && v >= 1.0 && v.fract() == 0.0 && v <= f64::from(u32::MAX) {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    self.visit_u64(v as u64)
+                } else {
+                    Err(E::custom("desktop number must be an integer >= 1"))
+                }
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                match v {
+                    "all" => Ok(DesktopRuleTarget::All),
+                    _ => Err(E::custom(format!(
+                        "invalid desktop rule {v:?}: expected >= 1 or \"all\""
+                    ))),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(DesktopRuleVisitor)
+    }
+}
+
 /// `WindowParams` defines rules and properties for specific windows based on their title or bundle ID.
 /// These parameters can override default window management behavior, such as forcing a window to float or setting its initial index.
 #[derive(Clone, Debug, Deserialize)]
@@ -1581,6 +1853,8 @@ pub struct WindowParams {
     pub manage: Option<bool>,
     /// An optional preferred index for the window's position in the window strip.
     pub index: Option<usize>,
+    /// Native macOS Desktop placement when the window spawns (`2` or `"all"`).
+    pub desktop: Option<DesktopRuleTarget>,
     pub vertical_padding: Option<i32>,
     pub horizontal_padding: Option<i32>,
     pub dont_focus: Option<bool>,
@@ -1615,6 +1889,7 @@ impl WindowParams {
             floating: None,
             manage: None,
             index: None,
+            desktop: None,
             vertical_padding: None,
             horizontal_padding: None,
             dont_focus: None,
@@ -1792,7 +2067,17 @@ pub(crate) fn prime_virtual_keymap() {
 /// happened (harmless in unit tests, rare elsewhere).
 #[cfg(feature = "lua")]
 fn virtual_keymap() -> &'static [(String, u8)] {
-    VIRTUAL_KEYMAP.get_or_init(generate_virtual_keymap)
+    VIRTUAL_KEYMAP.get_or_init(keymap_for_config_parsing)
+}
+
+#[cfg(not(test))]
+fn keymap_for_config_parsing() -> Vec<(String, u8)> {
+    generate_virtual_keymap()
+}
+
+#[cfg(test)]
+fn keymap_for_config_parsing() -> Vec<(String, u8)> {
+    test_virtual_keymap()
 }
 
 /// Resolves a keybinding string like `"ctrl+alt-h"` into a `(keycode, Modifiers)` pair.
@@ -1821,12 +2106,22 @@ fn resolve_keybinding_str(input: &str, virtual_keys: &[(String, u8)]) -> Result<
 }
 
 fn keycode_for_key_name(key: &str, virtual_keys: &[(String, u8)]) -> Option<u8> {
-    virtual_keys
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, c)| *c)
+    // A keypad key yields to the US position of the same name. On AZERTY only
+    // the keypad types digits, and "1" must still bind the top-row key.
+    let typed_by = |keypad: bool| {
+        virtual_keys
+            .iter()
+            .find(|(k, c)| k == key && is_keypad(*c) == keypad)
+            .map(|(_, c)| *c)
+    };
+    typed_by(false)
         .or_else(|| virtual_keycode().find(|(k, _)| *k == key).map(|(_, c)| *c))
+        .or_else(|| typed_by(true))
         .or_else(|| literal_keycode().find(|(k, _)| *k == key).map(|(_, c)| *c))
+}
+
+fn is_keypad(code: u8) -> bool {
+    virtual_keycode().any(|(name, c)| *c == code && name.starts_with("keypad"))
 }
 
 /// Parses a string containing modifier names (e.g., "alt", "shift", "cmd", "ctrl") separated by "+", and returns their combined bitmask.
@@ -2109,6 +2404,12 @@ enum UCKeyAction {
 ///
 /// A `Vec<(String, u8)>` containing the translated key names and their keycodes. Returns an empty vector if an error occurs during keyboard layout fetching.
 fn generate_virtual_keymap() -> Vec<(String, u8)> {
+    // HIToolbox aborts the process when two threads call TIS at once, as
+    // parallel tests do.
+    static TIS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = TIS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let keyboard = AXUIWrapper::from_retained(unsafe {
         TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
     })
@@ -2160,6 +2461,22 @@ fn generate_virtual_keymap() -> Vec<(String, u8)> {
         })
         .flatten()
         .collect()
+}
+
+#[test]
+fn test_keymaps_built_on_several_threads_at_once_do_not_abort() {
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..5 {
+                    generate_virtual_keymap();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("building a keymap");
+    }
 }
 
 #[cfg(test)]
@@ -2299,8 +2616,12 @@ index = 1
     ));
 
     let defaults = Config::default();
-    assert_eq!(defaults.swipe_sensitivity(), 0.35);
-    assert_eq!(defaults.swipe_deceleration(), 4.0);
+    assert_eq!(defaults.swipe_sensitivity(), 1.75);
+    assert_eq!(defaults.swipe_deceleration(), 8.0);
+
+    let fastest = Config::try_from("[swipe]\nsensitivity = 2.0\ndeceleration = 10.0\n").unwrap();
+    assert_eq!(fastest.swipe_sensitivity(), 10.0);
+    assert_eq!(fastest.swipe_deceleration(), 20.0);
 }
 
 #[test]
@@ -2335,6 +2656,18 @@ window_virtualsendnum_3 = "cmd + alt + shift - 3"
             2,
             MoveFocus::Stay
         )))
+    ));
+}
+
+#[test]
+fn test_overview_binding() {
+    let config = Config::try_from("[bindings]\noverview = \"alt - o\"\n").expect("parses");
+    let keycode = virtual_keycode()
+        .find_map(|(s, v)| (*s == "o").then_some(*v))
+        .unwrap();
+    assert!(matches!(
+        config.find_keybind(keycode, Modifiers::ALT),
+        Some(Command::Overview)
     ));
 }
 
@@ -2381,6 +2714,54 @@ fn test_parse_vertical_resize_commands() {
         Command::Window(Operation::ResizeVertical(ResizeDirection::Shrink))
     ));
     assert!(parse_command(&["window", "vertical", "wider"]).is_err());
+}
+
+#[test]
+fn test_parse_step_resize_commands() {
+    let parse = |key: &str| parse_command(&key.split('_').collect::<Vec<_>>()).unwrap();
+    assert!(matches!(
+        parse("window_step"),
+        Command::Window(Operation::ResizeStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_step_grow"),
+        Command::Window(Operation::ResizeStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_step_shrink"),
+        Command::Window(Operation::ResizeStep(ResizeDirection::Shrink))
+    ));
+    assert!(matches!(
+        parse("window_vertical_step"),
+        Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_vertical_step_grow"),
+        Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_vertical_step_shrink"),
+        Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Shrink))
+    ));
+    assert!(parse_command(&["window", "step", "wider"]).is_err());
+}
+
+#[test]
+fn test_window_resize_step_falls_back_to_five_points() {
+    let step = |options: &str| {
+        Config::try_from(format!("[options]\n{options}\n[bindings]\n").as_str())
+            .unwrap()
+            .window_resize_step()
+    };
+    assert!((step("") - 0.05).abs() < f64::EPSILON);
+    assert!((step("window_resize_step = 0.1") - 0.1).abs() < f64::EPSILON);
+    assert!((step("window_resize_step = 1.0") - 1.0).abs() < f64::EPSILON);
+    for invalid in ["0.0", "-0.1", "1.5"] {
+        assert!(
+            (step(&format!("window_resize_step = {invalid}")) - 0.05).abs() < f64::EPSILON,
+            "window_resize_step = {invalid} must fall back to the default"
+        );
+    }
 }
 
 #[test]
@@ -2447,6 +2828,7 @@ fn test_grid_ratios() {
         floating: None,
         manage: None,
         index: None,
+        desktop: None,
         vertical_padding: None,
         horizontal_padding: None,
         dont_focus: None,
@@ -2630,6 +3012,172 @@ fn test_first_launch_creates_parseable_config_without_overwriting_it() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
 
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(test)]
+const STARTUP_LOOKUP_CHILD: &str = "PANERU_TEST_STARTUP_LOOKUP_CHILD";
+
+/// Child half of [`startup_config_lookup`]. The guard keeps an
+/// `--include-ignored` run from reading the real environment.
+#[test]
+#[ignore = "run by startup_config_lookup in a child process"]
+fn startup_config_lookup_child() {
+    if env::var_os(STARTUP_LOOKUP_CHILD).is_none() {
+        return;
+    }
+    // Same order as `setup_bevy_app`.
+    #[cfg(feature = "lua")]
+    ensure_lua_file().unwrap();
+    let found = CONFIGURATION_FILE
+        .as_deref()
+        .map(|path| path.display().to_string());
+    println!("{STARTUP_LOOKUP_CHILD}={}", found.unwrap_or_default());
+}
+
+/// Resolves the startup configuration in a child test process whose `HOME`,
+/// XDG directories, and `$PANERU_CONFIG` all point into `root`. The lookup
+/// reads process-wide state (the environment and a `LazyLock`), so it cannot
+/// run in this shared test process.
+#[cfg(test)]
+fn startup_config_lookup(root: &Path, explicit: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new(env::current_exe().unwrap())
+        .args([
+            "config::startup_config_lookup_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(root)
+        .env(STARTUP_LOOKUP_CHILD, "1")
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .env("XDG_CONFIG_DIRS", root.join("xdg-dirs"))
+        .env("PANERU_CONFIG", explicit)
+        .env_remove("PANERU_LUA")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "child lookup failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{STARTUP_LOOKUP_CHILD}=")))
+        .unwrap_or_else(|| panic!("child lookup did not run:\n{stdout}"));
+    (!found.is_empty()).then(|| PathBuf::from(found))
+}
+
+#[cfg(test)]
+fn scratch_config_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "paneru-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    create_dir_all(root.join("home")).unwrap();
+    root
+}
+
+#[test]
+fn test_explicit_config_path_wins_over_a_config_in_home() {
+    let root = scratch_config_root("explicit-over-home");
+    let standalone = root.join("home").join(".paneru.toml");
+    let custom = "[options]\nauto_center = false\n\n[bindings]\n";
+    std::fs::write(&standalone, custom).unwrap();
+    let explicit = root.join("app").join("paneru.toml");
+
+    assert_eq!(
+        startup_config_lookup(&root, &explicit),
+        Some(explicit.clone())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&explicit).unwrap(),
+        DEFAULT_CONFIGURATION
+    );
+    assert_eq!(std::fs::read_to_string(&standalone).unwrap(), custom);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_missing_explicit_config_is_created_at_that_path() {
+    let root = scratch_config_root("explicit-missing");
+    let explicit = root.join("app").join("paneru.toml");
+
+    assert_eq!(
+        startup_config_lookup(&root, &explicit),
+        Some(explicit.clone())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&explicit).unwrap(),
+        DEFAULT_CONFIGURATION
+    );
+    assert!(
+        !root.join("xdg").exists(),
+        "nothing should be created in the XDG configuration directory"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_bare_relative_explicit_config_is_created_in_working_directory() {
+    let root = scratch_config_root("explicit-bare-relative");
+    let explicit = Path::new("paneru.toml");
+
+    assert_eq!(
+        startup_config_lookup(&root, explicit),
+        Some(explicit.to_path_buf())
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(explicit)).unwrap(),
+        DEFAULT_CONFIGURATION
+    );
+    assert!(
+        !root.join("xdg").exists(),
+        "nothing should be created in the XDG configuration directory"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_empty_explicit_config_falls_back_to_standard_locations() {
+    let root = scratch_config_root("explicit-empty");
+    let standalone = root.join("home").join(".paneru.toml");
+    let custom = "[options]\nauto_center = false\n\n[bindings]\n";
+    std::fs::write(&standalone, custom).unwrap();
+
+    assert_eq!(
+        startup_config_lookup(&root, Path::new("")),
+        Some(standalone.clone())
+    );
+    assert_eq!(std::fs::read_to_string(&standalone).unwrap(), custom);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_existing_lua_script_takes_precedence_over_missing_explicit_config() {
+    let root = scratch_config_root("explicit-under-lua");
+    let lua_dir = root.join("xdg").join("paneru");
+    create_dir_all(&lua_dir).unwrap();
+    std::fs::write(lua_dir.join("init.lua"), "-- custom lua\n").unwrap();
+    let explicit = root.join("app").join("paneru.toml");
+
+    assert_eq!(startup_config_lookup(&root, &explicit), None);
+    assert!(
+        !explicit.exists(),
+        "explicit TOML must not be created when an init.lua already exists"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2870,6 +3418,125 @@ window_grow = "alt - minus"
     ));
 }
 
+#[test]
+fn test_digit_names_bind_the_top_row_when_only_the_keypad_types_digits() {
+    // The characters French AZERTY types without Shift.
+    let azerty = [
+        (0x00, "q"),
+        (0x06, "w"),
+        (0x0c, "a"),
+        (0x0d, "z"),
+        (0x12, "&"),
+        (0x13, "é"),
+        (0x14, "\""),
+        (0x15, "'"),
+        (0x16, "§"),
+        (0x17, "("),
+        (0x19, "ç"),
+        (0x1a, "è"),
+        (0x1c, "!"),
+        (0x1d, "à"),
+        (0x43, "*"),
+        (0x52, "0"),
+        (0x53, "1"),
+        (0x54, "2"),
+        (0x55, "3"),
+        (0x56, "4"),
+        (0x57, "5"),
+        (0x58, "6"),
+        (0x59, "7"),
+        (0x5b, "8"),
+        (0x5c, "9"),
+    ];
+    let virtual_keys = test_virtual_keymap()
+        .into_iter()
+        .map(
+            |(name, code)| match azerty.iter().find(|(c, _)| *c == code) {
+                Some((_, character)) => ((*character).to_string(), code),
+                None => (name, code),
+            },
+        )
+        .collect::<Vec<_>>();
+    let keycode = |name: &str| keycode_for_key_name(name, &virtual_keys);
+
+    for (digit, top_row) in [
+        ("1", 0x12),
+        ("2", 0x13),
+        ("3", 0x14),
+        ("4", 0x15),
+        ("5", 0x17),
+        ("6", 0x16),
+        ("7", 0x1a),
+        ("8", 0x1c),
+        ("9", 0x19),
+        ("0", 0x1d),
+    ] {
+        assert_eq!(
+            keycode(digit),
+            Some(top_row),
+            "{digit} must bind the top-row key"
+        );
+    }
+    assert_eq!(keycode("&"), Some(0x12));
+    assert_eq!(
+        keycode("a"),
+        Some(0x0c),
+        "a letter must bind the key that types it, not its US position"
+    );
+    assert_eq!(
+        keycode("keypad1"),
+        Some(0x53),
+        "keypad names must still bind the keypad"
+    );
+    assert_eq!(
+        keycode("*"),
+        Some(0x43),
+        "a character that only a keypad key types must still bind that key"
+    );
+}
+
+#[test]
+fn test_unknown_key_name_does_not_bind_the_a_key() {
+    let input = r#"
+[bindings]
+window_focus_west = ["ctrl+alt-lefarrow", "ctrl+alt-h"]
+window_focus_east = "ctrl+alt-rigtharrow"
+"#;
+    let virtual_keys = test_virtual_keymap();
+    let config = Config {
+        inner: Arc::new(ArcSwap::from_pointee(
+            InnerConfig::parse_config_with_virtual_keys(input, &virtual_keys)
+                .expect("an unknown key name must not reject the whole file"),
+        )),
+    };
+    let keycode = |name: &str| keycode_for_key_name(name, &virtual_keys).unwrap();
+    let chord = Modifiers::CTRL | Modifiers::ALT;
+
+    assert_eq!(keycode("a"), 0);
+    assert_eq!(
+        config.find_keybind(keycode("a"), chord),
+        None,
+        "a mistyped key name must not bind the A key"
+    );
+    assert_eq!(
+        config.find_keybind(keycode("h"), chord),
+        Some(Command::Window(Operation::Focus(
+            crate::commands::Direction::West
+        ))),
+        "the valid chords of the same command must still bind"
+    );
+}
+
+#[test]
+fn test_unknown_command_with_no_keys_is_rejected() {
+    let virtual_keys = test_virtual_keymap();
+    assert!(
+        InnerConfig::parse_config_with_virtual_keys("[bindings]\nbogus_cmd = []\n", &virtual_keys)
+            .is_err(),
+        "an unknown command name must be rejected even with no keys"
+    );
+}
+
 #[cfg(all(test, feature = "lua"))]
 mod lua_setup_tests {
     use super::*;
@@ -2991,4 +3658,24 @@ fn gesture_page_distance_rejects_nonpositive_and_nonfinite_values() {
             "accepted {value}"
         );
     }
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn test_overview_live_preview_config() {
+    let defaults = Config::try_from("").expect("empty config parses");
+    assert_eq!(defaults.overview_live_previews(), 4);
+    assert_eq!(defaults.overview_live_margin(), 0.0);
+    let config = Config::try_from(
+        r"
+[overview]
+live_previews = 7
+live_margin = 0.5
+",
+    )
+    .expect("overview section parses");
+    assert_eq!(config.overview_live_previews(), 7);
+    assert_eq!(config.overview_live_margin(), 0.5);
+    let negative = Config::try_from("[overview]\nlive_margin = -1.0\n").expect("parses");
+    assert_eq!(negative.overview_live_margin(), 0.0);
 }

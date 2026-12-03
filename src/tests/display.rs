@@ -29,7 +29,11 @@ fn test_multi_display_lifecycle() {
         },
     ];
 
-    let mut harness = TestHarness::new().with_windows(1);
+    let mut harness = TestHarness::new().with_windows(1).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
     harness
         .app
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
@@ -38,22 +42,30 @@ fn test_multi_display_lifecycle() {
 
     harness
         .on_iteration(1, |world, state| {
-            let mut query = world.query_filtered::<Entity, With<Display>>();
-            query.single(world).expect("should have one display");
+            assert!(
+                world
+                    .query::<&Display>()
+                    .iter(world)
+                    .any(|display| display.id() == TEST_DISPLAY_ID)
+            );
             state.remove_display(TEST_DISPLAY_ID);
         })
         .on_iteration(2, |world, mut state| {
             assert!(
                 world
-                    .query_filtered::<Entity, With<Display>>()
-                    .single(world)
-                    .is_err(),
+                    .query::<&Display>()
+                    .iter(world)
+                    .all(|display| display.id() != TEST_DISPLAY_ID),
                 "display should be despawned"
             );
 
             let workspace_entity = {
-                let mut query = world.query_filtered::<Entity, With<LayoutStrip>>();
-                query.single(world).expect("should have one workspace")
+                world
+                    .query::<(Entity, &LayoutStrip)>()
+                    .iter(world)
+                    .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                    .expect("the workspace should survive")
+                    .0
             };
             let workspace = world.entity(workspace_entity);
             assert!(
@@ -72,13 +84,19 @@ fn test_multi_display_lifecycle() {
         })
         .on_iteration(3, |world, _state| {
             let new_display_entity = world
-                .query_filtered::<Entity, With<Display>>()
-                .single(world)
-                .expect("display should be spawned again");
+                .query::<(Entity, &Display)>()
+                .iter(world)
+                .find(|(_, display)| display.id() == TEST_DISPLAY_ID)
+                .expect("display should be spawned again")
+                .0;
 
             let workspace_entity = {
-                let mut query = world.query_filtered::<Entity, With<LayoutStrip>>();
-                query.single(world).expect("should have one workspace")
+                world
+                    .query::<(Entity, &LayoutStrip)>()
+                    .iter(world)
+                    .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                    .expect("the workspace should survive")
+                    .0
             };
             let workspace = world.entity(workspace_entity);
             assert!(
@@ -113,21 +131,30 @@ fn test_multi_workspace_orphaning() {
     }));
 
     let workspaces = vec![TEST_WORKSPACE_ID, TEST_WORKSPACE_ID + 1];
-    let harness = TestHarness::new().with_display(
-        TEST_DISPLAY_ID,
-        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
-        workspaces,
-    );
+    let harness = TestHarness::new()
+        .with_display(
+            TEST_DISPLAY_ID,
+            IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+            workspaces,
+        )
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        );
     harness
         .on_iteration(1, |world, state| {
             let display_entity = world
-                .query_filtered::<Entity, With<Display>>()
-                .single(world)
-                .expect("should have one display");
+                .query::<(Entity, &Display)>()
+                .iter(world)
+                .find(|(_, display)| display.id() == TEST_DISPLAY_ID)
+                .expect("the source display should exist")
+                .0;
 
             let workspace_entities = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
+                .query::<(Entity, &LayoutStrip)>()
                 .iter(world)
+                .filter_map(|(entity, strip)| (strip.id() != EXT_WORKSPACE_ID).then_some(entity))
                 .collect::<Vec<_>>();
             assert_eq!(workspace_entities.len(), 2, "should have two workspaces");
 
@@ -142,8 +169,9 @@ fn test_multi_workspace_orphaning() {
         })
         .on_iteration(8, |world, _state| {
             let workspace_entities = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
+                .query::<(Entity, &LayoutStrip)>()
                 .iter(world)
+                .filter_map(|(entity, strip)| (strip.id() != EXT_WORKSPACE_ID).then_some(entity))
                 .collect::<Vec<_>>();
             for &ws in &workspace_entities {
                 let entity: EntityRef = world.entity(ws);
@@ -244,6 +272,56 @@ fn test_next_display_inserts_into_target_strip() {
             assert_not_on_workspace!(world, 0, TEST_WORKSPACE_ID);
         })
         .run(commands);
+}
+
+/// A window macOS filled covers its display and ignores the edge padding, so
+/// it is wider than the tiled viewport. Moved to another display, it fits
+/// that display's viewport instead of keeping the extra width past its edge.
+#[test]
+fn test_next_display_fits_a_filled_window_to_the_target_viewport() {
+    const PADDING: u16 = 40;
+    let config: Config = (
+        MainOptions {
+            padding_left: Some(PADDING),
+            padding_right: Some(PADDING),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        );
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness
+        .mock_state
+        .os_move_window(0, Origin::new(0, TEST_MENUBAR_HEIGHT));
+    harness.mock_state.os_resize_window(
+        0,
+        Size::new(
+            TEST_DISPLAY_WIDTH,
+            TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT,
+        ),
+    );
+    harness.advance(Duration::from_secs(1));
+
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    }]);
+    harness.advance(Duration::from_secs(1));
+
+    let padding = i32::from(PADDING);
+    let frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(
+        (frame.min.x, frame.max.x),
+        (padding, EXT_DISPLAY_WIDTH - padding),
+        "the filled window must fit the target viewport, got {frame:?}"
+    );
 }
 
 #[test]
@@ -529,7 +607,9 @@ fn test_display_configuration_catches_late_geometry_change() {
 }
 
 #[test]
-fn test_transient_empty_display_list_keeps_layout_and_retries() {
+fn test_empty_display_list_keeps_layout_and_stops_retrying_until_display_returns() {
+    use crate::ecs::display::DisplayReconcileState;
+
     let mut harness = TestHarness::new().with_windows(1);
     harness.advance(Duration::from_millis(500));
     harness.mock_state.remove_display(TEST_DISPLAY_ID);
@@ -538,7 +618,8 @@ fn test_transient_empty_display_list_keeps_layout_and_retries() {
         .write_message::<Event>(Event::DisplayConfigured {
             display_id: TEST_DISPLAY_ID,
         });
-    harness.advance(Duration::from_millis(600));
+    // Advance past the full bounded retry schedule (350ms + 1s + 1s + 2s + 4s = 8.35s).
+    harness.advance(Duration::from_secs(10));
 
     let world = harness.world();
     let display_entity = world
@@ -553,19 +634,60 @@ fn test_transient_empty_display_list_keeps_layout_and_retries() {
         world.get::<ChildOf>(strip_entity).unwrap().parent(),
         display_entity
     );
+    let reconcile = world.resource::<DisplayReconcileState>();
+    assert!(
+        reconcile.is_idle(),
+        "reconcile must stop polling once retries are exhausted"
+    );
+    assert!(
+        !reconcile.is_settling(),
+        "reconcile must not remain stuck in settling state while idle"
+    );
+
+    // A returning display wakes reconciliation via a display event.
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(100, 0, TEST_DISPLAY_WIDTH + 100, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID],
+    );
+    harness.world().write_message::<Event>(Event::DisplayAdded {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_millis(600));
+    let world = harness.world();
+    let display = world.query::<&Display>().single(world).unwrap();
+    assert_eq!(
+        display.bounds().min.x,
+        100,
+        "display event should wake reconciliation and apply the recovered display"
+    );
+}
+
+#[test]
+fn test_empty_display_list_recovers_within_slow_dock_retry_window() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_millis(500));
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .world()
+        .write_message::<Event>(Event::DisplayConfigured {
+            display_id: TEST_DISPLAY_ID,
+        });
+    // Still within the extended 8.35s backoff window (past the old 3.35s cap).
+    harness.advance(Duration::from_secs(5));
 
     harness.mock_state.add_display(
         TEST_DISPLAY_ID,
         IRect::new(100, 0, TEST_DISPLAY_WIDTH + 100, TEST_DISPLAY_HEIGHT),
         vec![TEST_WORKSPACE_ID],
     );
-    harness.advance(Duration::from_millis(1600));
+    harness.advance(Duration::from_secs(4));
     let world = harness.world();
     let display = world.query::<&Display>().single(world).unwrap();
     assert_eq!(
         display.bounds().min.x,
         100,
-        "retry should use the recovered display"
+        "extended bounded retry should catch a slow dock before going idle"
     );
 }
 
@@ -830,6 +952,58 @@ fn test_hidden_stack_stays_off_the_display_below() {
         .run(commands);
 }
 
+/// Paneru's exit cleanup centers each window on its own display. A hidden
+/// workspace's windows are parked at the display's bottom-right corner, so
+/// their centers lie in the display below; they used to be centered there.
+#[test]
+fn test_exit_keeps_hidden_windows_on_their_display() {
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            0,
+            TEST_DISPLAY_HEIGHT,
+            EXT_DISPLAY_WIDTH,
+            TEST_DISPLAY_HEIGHT + EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID],
+    );
+
+    let commands = vec![
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(1)),
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    harness
+        .on_iteration(1, |world, _state| {
+            // Run just the frame-restoration system before checking the layout.
+            world.write_message(AppExit::Success);
+            world
+                .run_system_once(crate::ecs::systems::cleanup_on_exit)
+                .expect("the exit cleanup runs");
+            world.resource_mut::<Messages<AppExit>>().clear();
+
+            let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+            let mut query = world.query::<&crate::manager::Window>();
+            for window in query.iter(world) {
+                let frame = window.frame();
+                assert!(
+                    display.contains(frame.min) && display.contains(frame.max),
+                    "window {} centered at {:?}, off its own display",
+                    window.id(),
+                    frame
+                );
+            }
+        })
+        .run(commands);
+}
+
 /// Focusing a window on another display and coming back must not re-derive the
 /// strip offset on the display we left: the centering the user asked for there
 /// is still what they want to see when they return.
@@ -1064,10 +1238,16 @@ fn test_empty_baseline_row_survives_display_removal() {
     });
 
     TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
         .on_iteration(0, |world, state| {
             let strips = world
                 .query::<&LayoutStrip>()
                 .iter(world)
+                .filter(|strip| strip.id() == TEST_WORKSPACE_ID)
                 .map(|strip| strip.virtual_index)
                 .collect::<Vec<_>>();
             assert_eq!(strips, vec![0], "the space starts with an empty row 0");
@@ -1075,9 +1255,11 @@ fn test_empty_baseline_row_survives_display_removal() {
         })
         .on_iteration(7, |world, mut state| {
             let entity = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
-                .single(world)
-                .expect("empty row 0 should be orphaned, not despawned");
+                .query::<(Entity, &LayoutStrip)>()
+                .iter(world)
+                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                .expect("empty row 0 should be orphaned, not despawned")
+                .0;
             assert!(
                 world.entity(entity).get::<Timeout>().is_some(),
                 "orphaned row 0 should carry a timeout"
@@ -1090,9 +1272,11 @@ fn test_empty_baseline_row_survives_display_removal() {
         })
         .on_iteration(8, |world, _state| {
             let entity = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
-                .single(world)
-                .expect("row 0 should still exist after the display returns");
+                .query::<(Entity, &LayoutStrip)>()
+                .iter(world)
+                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                .expect("row 0 should still exist after the display returns")
+                .0;
             assert!(
                 world.entity(entity).get::<ChildOf>().is_some(),
                 "row 0 should be re-parented to the returning display"
@@ -1177,6 +1361,1808 @@ fn test_swap_north_still_leaves_display_by_default() {
         .on_iteration(2, move |world, _state| {
             assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
             assert_not_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_mouse_to_next_display_preserves_selected_virtual_workspace() {
+    use crate::assert_focused;
+    use crate::commands::{Direction, MoveFocus, Operation};
+    use crate::ecs::{ActiveWorkspaceMarker, SelectedVirtualMarker};
+    use bevy::ecs::query::Has;
+
+    let config = Config::try_from("default_workspaces = 3\n").unwrap();
+    let display_bounds = IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0);
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 100 },
+        // Move window 100 to VW 2 (virtual_index 1) while staying on VW 1 (virtual_index 0) with window 101.
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        // Switch to VW 2 (virtual_index 1) and back to VW 1 (virtual_index 0) on the primary display.
+        Event::Command {
+            command: Command::Window(Operation::Virtual(Direction::South)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Virtual(Direction::North)),
+        },
+        // Move mouse/focus to the secondary display.
+        Event::Command {
+            command: Command::Mouse(MouseMove::ToNextDisplay),
+        },
+        // Move mouse/focus back to the primary display: must land on VW 1 (window 101), not VW 2 (window 100).
+        Event::Command {
+            command: Command::Mouse(MouseMove::ToNextDisplay),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_display(EXT_DISPLAY_ID, display_bounds, vec![EXT_WORKSPACE_ID])
+        .with_workspace_window(100, TEST_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, TEST_WORKSPACE_ID, |_| {})
+        .with_workspace_window(200, EXT_WORKSPACE_ID, |data| {
+            data.frame = IRect::from_corners(
+                Origin::new(0, -EXT_DISPLAY_HEIGHT),
+                Origin::new(TEST_WINDOW_WIDTH, -EXT_DISPLAY_HEIGHT + TEST_WINDOW_HEIGHT),
+            );
+        })
+        .on_iteration(3, |world, _state| {
+            let selected_primary: Vec<u32> = world
+                .query::<(&LayoutStrip, Has<SelectedVirtualMarker>)>()
+                .iter(world)
+                .filter_map(|(s, sel)| {
+                    (s.id() == TEST_WORKSPACE_ID && sel).then_some(s.virtual_index)
+                })
+                .collect();
+            assert_eq!(
+                selected_primary,
+                vec![0],
+                "VW 1 must remain selected on primary display"
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 200);
+        })
+        .on_iteration(5, |world, _state| {
+            assert_focused!(world, 101);
+            let active_virtual: Option<u32> = world
+                .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+                .iter(world)
+                .next()
+                .map(|s| s.virtual_index);
+            assert_eq!(
+                active_virtual,
+                Some(0),
+                "returning to primary display must keep VW 1 active"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_horizontal_mouse_warp_also_warps_a_drag() {
+    let config: Config = (
+        MainOptions {
+            horizontal_mouse_warp: Some(1),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let above = IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0);
+    let approach = objc2_core_foundation::CGPoint {
+        x: f64::from(TEST_DISPLAY_WIDTH - 20),
+        y: f64::from(TEST_DISPLAY_HEIGHT / 2),
+    };
+    let edge = objc2_core_foundation::CGPoint {
+        x: f64::from(TEST_DISPLAY_WIDTH - 1),
+        y: f64::from(TEST_DISPLAY_HEIGHT / 2),
+    };
+    let modifiers = crate::platform::Modifiers::empty();
+    for (first, second) in [
+        (
+            Event::MouseMoved {
+                point: approach,
+                modifiers,
+            },
+            Event::MouseMoved {
+                point: edge,
+                modifiers,
+            },
+        ),
+        (
+            Event::MouseDragged {
+                button: crate::events::MouseButton::Left,
+                point: approach,
+                modifiers,
+            },
+            Event::MouseDragged {
+                button: crate::events::MouseButton::Left,
+                point: edge,
+                modifiers,
+            },
+        ),
+    ] {
+        let label = format!("{second:?}");
+        let commands = vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ];
+        TestHarness::new()
+            .with_config(config.clone())
+            .with_windows(1)
+            .with_display(EXT_DISPLAY_ID, above, vec![EXT_WORKSPACE_ID])
+            .on_iteration(1, move |world, _state| {
+                world.write_message(first.clone());
+                world.write_message(second.clone());
+            })
+            .on_iteration(2, move |_world, state| {
+                let cursor = state.cursor_position();
+                assert!(
+                    above.contains(cursor),
+                    "{label} at the right edge left the pointer at {cursor:?}"
+                );
+            })
+            .run(commands);
+    }
+}
+
+/// A window's width is kept as a share of its own display, not of the one
+/// with focus: 960 wide on the 1920 monitor is half, though the laptop has
+/// focus.
+#[test]
+fn test_a_window_keeps_its_share_of_its_own_display() {
+    let mut harness = TestHarness::new();
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    let ext_origin = Origin::new(0, -EXT_DISPLAY_HEIGHT + TEST_MENUBAR_HEIGHT);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_WORKSPACE_ID,
+        100,
+        IRect::from_corners(ext_origin, ext_origin + size),
+    );
+    harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        200,
+        IRect::from_corners(Origin::new(0, 0), Size::new(0, 0) + size),
+    );
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 200 },
+        Event::MenuOpened { window_id: 200 },
+        Event::MenuOpened { window_id: 200 },
+    ];
+    harness
+        .on_iteration(1, |world, _state| {
+            let entity = crate::tests::harness::find_window_entity(100, world);
+            let mut bounds = world.get_mut::<crate::ecs::Bounds>(entity).expect("bounds");
+            bounds.0.x = EXT_DISPLAY_WIDTH / 2;
+        })
+        .on_iteration(2, |world, _state| {
+            let entity = crate::tests::harness::find_window_entity(100, world);
+            let ratio = world
+                .get::<crate::ecs::WidthRatio>(entity)
+                .expect("ratio")
+                .0;
+            assert!(
+                (ratio - 0.5).abs() < 0.01,
+                "half the monitor's width is a share of 0.5, not {ratio}"
+            );
+        })
+        .run(commands);
+}
+
+/// Unplugs `EXT_DISPLAY_ID`, which holds window 100, after focusing window 100
+/// (`focus_removed` is true) or window 0 on the surviving display. macOS moves
+/// window 100 to the surviving display, where it becomes a second row.
+fn remove_display_holding_window_100(
+    focus_removed: bool,
+    verify: impl FnMut(&mut World, MockState) + 'static,
+) {
+    let focused = if focus_removed { 100 } else { 0 };
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::WindowFocused { window_id: focused },
+        Event::DisplayRemoved {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(2)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {});
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    harness
+        .on_iteration(0, move |_world, state| {
+            if focus_removed {
+                state.activate_display(EXT_DISPLAY_ID);
+            }
+            state.set_focused_window(focused);
+        })
+        .on_iteration(1, move |world, state| {
+            crate::assert_focused!(world, focused);
+            state.remove_display(EXT_DISPLAY_ID);
+            state.update_window(100, |w| w.workspace_id = TEST_WORKSPACE_ID);
+        })
+        .on_iteration(2, verify)
+        .run(commands);
+}
+
+/// Each row on the surviving display, in `virtual_index` order: its windows,
+/// and whether it is active, selected, and parked.
+fn surviving_rows(world: &mut World) -> Vec<(Vec<WinID>, bool, bool, bool)> {
+    use crate::ecs::workspace::PreviousStripPosition;
+    use crate::ecs::{ActiveWorkspaceMarker, SelectedVirtualMarker};
+
+    let ids: std::collections::HashMap<Entity, WinID> = world
+        .query::<(Entity, &Window)>()
+        .iter(world)
+        .map(|(entity, window)| (entity, window.id()))
+        .collect();
+    let mut rows: Vec<_> = world
+        .query::<(
+            &LayoutStrip,
+            Has<ActiveWorkspaceMarker>,
+            Has<SelectedVirtualMarker>,
+            Has<PreviousStripPosition>,
+        )>()
+        .iter(world)
+        .filter(|(strip, ..)| strip.id() == TEST_WORKSPACE_ID)
+        .map(|(strip, active, selected, parked)| {
+            (
+                strip.virtual_index,
+                strip.all_windows().iter().map(|e| ids[e]).collect(),
+                active,
+                selected,
+                parked,
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(index, ..)| *index);
+    rows.into_iter()
+        .map(|(_, windows, active, selected, parked)| (windows, active, selected, parked))
+        .collect()
+}
+
+#[test]
+fn test_remove_focused_display_shows_the_focused_window() {
+    remove_display_holding_window_100(true, |world, state| {
+        crate::assert_focused!(world, 100);
+        let focused = state.create_window(100).frame();
+        for id in [0, 1] {
+            let frame = state.create_window(id).frame();
+            assert!(
+                frame.intersect(focused).is_empty(),
+                "window {id} at {frame:?} overlaps the focused window at {focused:?}"
+            );
+        }
+        assert_eq!(
+            focused,
+            IRect::new(
+                0,
+                TEST_MENUBAR_HEIGHT,
+                TEST_WINDOW_WIDTH,
+                TEST_DISPLAY_HEIGHT
+            ),
+            "the focused window takes the first slot of the shown row"
+        );
+    });
+}
+
+#[test]
+fn test_remove_unfocused_display_keeps_the_shown_row() {
+    remove_display_holding_window_100(false, |world, state| {
+        crate::assert_focused!(world, 0);
+        assert_eq!(
+            surviving_rows(world),
+            vec![
+                (vec![0, 1], true, true, false),
+                (vec![100], false, false, true)
+            ],
+        );
+        let parked_y = TEST_DISPLAY_HEIGHT - PARKED_STRIP_SLIVER;
+        assert_eq!(state.create_window(100).frame().min.y, parked_y);
+        assert!(state.create_window(0).frame().min.y < parked_y);
+    });
+}
+
+#[test]
+fn test_remove_display_keeps_windows_whose_space_is_destroyed() {
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(2)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::DisplayRemoved {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    harness
+        .on_iteration(0, |world, state| {
+            state.remove_display(EXT_DISPLAY_ID);
+            state.update_window(100, |w| w.workspace_id = TEST_WORKSPACE_ID);
+            state.update_window(101, |w| w.workspace_id = TEST_WORKSPACE_ID);
+            world.write_message(Event::SpaceDestroyed {
+                space_id: EXT_WORKSPACE_ID,
+            });
+        })
+        .on_iteration(1, |world, _state| {
+            let win100 = find_window_entity(100, world);
+            let win101 = find_window_entity(101, world);
+            let main_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == TEST_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            assert!(
+                main_strips
+                    .iter()
+                    .any(|(_, windows)| windows.contains(&win100) && windows.contains(&win101)),
+                "windows from the destroyed space must land in a strip on the surviving display: {main_strips:?}"
+            );
+            for id in [100, 101] {
+                assert_hotplug_window_width(world, id,
+                    crate::util::round_px(f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH)
+                        * f64::from(TEST_DISPLAY_WIDTH)));
+            }
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_remove_display_keeps_windows_when_the_space_goes_after_the_display() {
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(2)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness
+        .mock_state
+        .update_window(100, |w| w.workspace_id = TEST_WORKSPACE_ID);
+    harness
+        .mock_state
+        .update_window(101, |w| w.workspace_id = TEST_WORKSPACE_ID);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_millis(100));
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    });
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    let win100 = find_window_entity(100, world);
+    let win101 = find_window_entity(101, world);
+    let main_strips: Vec<(u32, Vec<Entity>)> = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .filter(|s| s.id() == TEST_WORKSPACE_ID)
+        .map(|s| (s.virtual_index, s.all_windows()))
+        .collect();
+    assert!(
+        main_strips
+            .iter()
+            .any(|(_, windows)| windows == &vec![win100, win101]),
+        "windows from the destroyed space must keep their order on the surviving display: {main_strips:?}"
+    );
+    for id in [100, 101] {
+        assert_hotplug_window_width(
+            world,
+            id,
+            crate::util::round_px(
+                f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH)
+                    * f64::from(TEST_DISPLAY_WIDTH),
+            ),
+        );
+    }
+}
+
+#[test]
+fn test_destroyed_space_on_a_present_display_is_not_orphaned() {
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(1)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    });
+    harness.advance(Duration::from_millis(100));
+
+    let world = harness.world();
+    let leftover = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .filter(|strip| strip.id() == EXT_WORKSPACE_ID)
+        .count();
+    assert_eq!(
+        leftover, 0,
+        "a space destroyed on a connected display is dropped, as before"
+    );
+}
+
+fn hotplug_viewport_width(world: &mut World, display_id: u32) -> i32 {
+    let mut displays = world.query::<(&Display, Option<&DockPosition>)>();
+    let (display, dock) = displays
+        .iter(world)
+        .find(|(display, _)| display.id() == display_id)
+        .expect("display must exist");
+    display
+        .actual_display_bounds(dock, world.resource::<Config>())
+        .width()
+}
+
+fn assert_hotplug_window_width(world: &mut World, id: WinID, expected_width: i32) {
+    let entity = find_window_entity(id, world);
+    let bounds = world.get::<crate::ecs::Bounds>(entity).expect("bounds");
+    let frame = world.get::<Window>(entity).expect("window").frame();
+    assert!(
+        (bounds.0.x - expected_width).abs() <= 2,
+        "#430: migrated tiled width must preserve its viewport share: expected {expected_width}, got {}",
+        bounds.0.x
+    );
+    assert!(
+        (frame.width() - expected_width).abs() <= 2,
+        "the committed window width must also be {expected_width}, got {}",
+        frame.width()
+    );
+}
+
+fn assert_hotplug_width_and_order(world: &mut World, expected_width: i32) {
+    let local = find_window_entity(0, world);
+    let first = find_window_entity(100, world);
+    let second = find_window_entity(101, world);
+    let mut strips = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .filter(|strip| strip.id() == TEST_WORKSPACE_ID)
+        .map(|strip| (strip.virtual_index, strip.all_windows()))
+        .collect::<Vec<_>>();
+    strips.sort_by_key(|(index, _)| *index);
+    assert_eq!(strips, vec![(0, vec![local]), (1, vec![first, second])]);
+    let first_x = world
+        .get::<crate::ecs::LayoutPosition>(first)
+        .expect("layout")
+        .0
+        .x;
+    let second_x = world
+        .get::<crate::ecs::LayoutPosition>(second)
+        .expect("layout")
+        .0
+        .x;
+    assert!(
+        second_x >= first_x + expected_width - 2,
+        "columns must not overlap after resizing"
+    );
+    assert_eq!(
+        world
+            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .iter(world)
+            .count(),
+        0,
+        "all temporary width snapshots must be consumed"
+    );
+    for id in [100, 101] {
+        assert_hotplug_window_width(world, id, expected_width);
+    }
+}
+
+fn hotplug_config(remember_setups: bool) -> Config {
+    (
+        MainOptions {
+            remember_display_setups: Some(remember_setups),
+            disable_native_tabs: Some(true),
+            animation_speed: Some(12.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+fn hotplug_harness(config: Config) -> TestHarness {
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(1)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness
+}
+
+fn set_hotplug_widths(harness: &mut TestHarness, ratio: f64) -> i32 {
+    let source_width = crate::util::round_px(
+        ratio * f64::from(hotplug_viewport_width(harness.world(), EXT_DISPLAY_ID)),
+    );
+    let expected_width = crate::util::round_px(
+        ratio * f64::from(hotplug_viewport_width(harness.world(), TEST_DISPLAY_ID)),
+    );
+    for id in [100, 101] {
+        let world = harness.world();
+        let entity = find_window_entity(id, world);
+        world
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .expect("bounds")
+            .0
+            .x = source_width;
+    }
+    harness.advance(Duration::from_millis(500));
+    for id in [100, 101] {
+        let world = harness.world();
+        let entity = find_window_entity(id, world);
+        assert_eq!(
+            world.get::<Window>(entity).expect("window").frame().width(),
+            source_width
+        );
+    }
+    expected_width
+}
+
+fn unplug_hotplug_windows(harness: &mut TestHarness, ids: &[WinID], space_destroyed_first: bool) {
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    let space_destroyed = Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    };
+    let display_removed = Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    };
+    let (first_event, second_event, delay) = if space_destroyed_first {
+        (space_destroyed, display_removed, Duration::from_millis(100))
+    } else {
+        // Let reconciliation remove the Display entity before SpaceDestroyed.
+        (display_removed, space_destroyed, Duration::from_millis(600))
+    };
+    harness.world().write_message(first_event);
+    harness.advance(delay);
+    for &id in ids {
+        harness
+            .mock_state
+            .update_window(id, |window| window.workspace_id = TEST_WORKSPACE_ID);
+    }
+    harness.world().write_message(second_event);
+    // Use the harness's normal 20 ms clock through both reconciliation passes.
+    harness.advance(Duration::from_secs(3));
+}
+
+fn check_hotplug_width_ratio(ratio: f64, space_destroyed_first: bool, remember_setups: bool) {
+    let mut harness = hotplug_harness(hotplug_config(remember_setups));
+    let expected_width = set_hotplug_widths(&mut harness, ratio);
+    unplug_hotplug_windows(&mut harness, &[100, 101], space_destroyed_first);
+    assert_hotplug_width_and_order(harness.world(), expected_width);
+
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(3));
+    assert_hotplug_width_and_order(harness.world(), expected_width);
+
+    harness.mock_state.focus_window(100);
+    harness.advance(Duration::from_secs(2));
+    assert_hotplug_width_and_order(harness.world(), expected_width);
+}
+
+#[test]
+fn test_hotplug_preserves_full_viewport_width() {
+    for space_first in [true, false] {
+        for remember in [false, true] {
+            check_hotplug_width_ratio(1.0, space_first, remember);
+        }
+    }
+}
+
+#[test]
+fn test_hotplug_preserves_half_viewport_width() {
+    for space_first in [true, false] {
+        for remember in [false, true] {
+            check_hotplug_width_ratio(0.5, space_first, remember);
+        }
+    }
+}
+
+#[test]
+fn test_hotplug_preserves_oversized_viewport_width() {
+    check_hotplug_width_ratio(1.5, true, false);
+}
+
+fn padded_hotplug_harness() -> TestHarness {
+    let config = Config::try_from(
+        "[options]\ndisable_native_tabs = true\nanimation_speed = 12.0\n[padding]\nleft = 17\nright = 31\ntop = 14\nbottom = 22\n[bindings]",
+    ).expect("valid padding configuration");
+    let mut harness = hotplug_harness(config);
+    let world = harness.world();
+    let displays = world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .map(|(entity, display)| (entity, display.id()))
+        .collect::<Vec<_>>();
+    for (entity, id) in displays {
+        world.entity_mut(entity).insert(if id == EXT_DISPLAY_ID {
+            DockPosition::Right(156)
+        } else {
+            DockPosition::Left(92)
+        });
+    }
+    harness
+}
+
+#[test]
+fn test_hotplug_preserves_width_with_dock_and_padding() {
+    for ratio in [0.5, 1.0, 1.5] {
+        let mut harness = padded_hotplug_harness();
+        let expected_width = set_hotplug_widths(&mut harness, ratio);
+        unplug_hotplug_windows(&mut harness, &[100, 101], true);
+        assert_hotplug_width_and_order(harness.world(), expected_width);
+    }
+}
+
+#[test]
+fn test_hotplug_fullwidth_toggle_restores_viewport_share() {
+    let mut harness = padded_hotplug_harness();
+    let expected_half = set_hotplug_widths(&mut harness, 0.5);
+    harness.mock_state.activate_display(EXT_DISPLAY_ID);
+    harness.mock_state.focus_window(100);
+    harness.advance(Duration::from_millis(500));
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::FullWidth),
+    }]);
+    harness.advance(Duration::from_secs(1));
+    let source_width = hotplug_viewport_width(harness.world(), EXT_DISPLAY_ID);
+    let target_width = hotplug_viewport_width(harness.world(), TEST_DISPLAY_ID);
+    let world = harness.world();
+    let entity = find_window_entity(100, world);
+    assert_eq!(
+        world.get::<Window>(entity).expect("window").frame().width(),
+        source_width
+    );
+
+    unplug_hotplug_windows(&mut harness, &[100, 101], false);
+    let world = harness.world();
+    let entity = find_window_entity(100, world);
+    assert!(world.get::<crate::ecs::FullWidthMarker>(entity).is_some());
+    assert!(
+        (world.get::<Window>(entity).expect("window").frame().width() - target_width).abs() <= 2
+    );
+    harness.mock_state.focus_window(100);
+    harness.advance(Duration::from_millis(500));
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::FullWidth),
+    }]);
+    harness.advance(Duration::from_secs(1));
+    assert_hotplug_width_and_order(harness.world(), expected_half);
+}
+
+#[test]
+fn test_hotplug_preserves_stack_and_tabs() {
+    use crate::ecs::layout::{Column, StackItem};
+    for space_first in [true, false] {
+        let mut harness = hotplug_harness(hotplug_config(false));
+        for id in [102, 103, 104] {
+            let window = harness.mock_state.spawn_window(
+                TEST_PROCESS_ID,
+                EXT_WORKSPACE_ID,
+                id,
+                IRect::new(
+                    0,
+                    -EXT_DISPLAY_HEIGHT,
+                    TEST_WINDOW_WIDTH,
+                    -EXT_DISPLAY_HEIGHT + 500,
+                ),
+            );
+            harness
+                .world()
+                .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+        }
+        harness.advance(Duration::from_millis(500));
+        let expected = set_hotplug_widths(&mut harness, 0.5);
+        let world = harness.world();
+        let windows = (100..=104)
+            .map(|id| find_window_entity(id, world))
+            .collect::<Vec<_>>();
+        let strip_entity = world
+            .query::<(Entity, &LayoutStrip)>()
+            .iter(world)
+            .find_map(|(entity, strip)| (strip.id() == EXT_WORKSPACE_ID).then_some(entity))
+            .expect("source strip");
+        let mut strip = world.get_mut::<LayoutStrip>(strip_entity).expect("strip");
+        strip.stack(windows[2]).expect("stack");
+        strip.stack(windows[3]).expect("stack");
+        strip.convert_to_tabs(windows[1], windows[2]).expect("tabs");
+        // Give every member the same half-viewport column width.
+        for entity in &windows {
+            world
+                .get_mut::<crate::ecs::Bounds>(*entity)
+                .expect("bounds")
+                .0
+                .x = EXT_DISPLAY_WIDTH / 2;
+        }
+        harness.advance(Duration::from_millis(500));
+        unplug_hotplug_windows(&mut harness, &[100, 101, 102, 103, 104], space_first);
+        let world = harness.world();
+        let strip = world
+            .query::<&LayoutStrip>()
+            .iter(world)
+            .find(|strip| strip.contains(windows[0]))
+            .expect("migrated strip");
+        assert_eq!(strip.id(), TEST_WORKSPACE_ID);
+        assert_eq!(strip.len(), 3);
+        assert!(matches!(strip.get(0).unwrap(), Column::Single(entity) if entity == windows[0]));
+        assert!(matches!(strip.get(1).unwrap(), Column::Stack(items)
+            if items == vec![StackItem::Tabs(vec![windows[2], windows[1]]), StackItem::Single(windows[3])]));
+        assert!(matches!(strip.get(2).unwrap(), Column::Single(entity) if entity == windows[4]));
+        for entity in windows {
+            assert!(
+                (world.get::<Window>(entity).expect("window").frame().width() - expected).abs()
+                    <= 2
+            );
+        }
+    }
+}
+
+#[test]
+fn test_hotplug_reparents_a_surviving_space_once() {
+    let mut harness = hotplug_harness(hotplug_config(false));
+    let expected = set_hotplug_widths(&mut harness, 0.5);
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_millis(600));
+    assert_eq!(
+        harness
+            .world()
+            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .iter(harness.app.world())
+            .count(),
+        1
+    );
+    // macOS later assigns the original Space ID to the remaining display.
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID, EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_secs(3));
+    for id in [100, 101] {
+        let world = harness.world();
+        let entity = find_window_entity(id, world);
+        assert!(
+            (world.get::<Window>(entity).expect("window").frame().width() - expected).abs() <= 2
+        );
+        assert_on_workspace!(world, id, EXT_WORKSPACE_ID);
+    }
+    assert_eq!(
+        harness
+            .world()
+            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .iter(harness.app.world())
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn test_hotplug_leaves_floating_and_native_fullscreen_widths_alone() {
+    use crate::ecs::{Bounds, NativeFullscreenMarker, Position, Unmanaged};
+    let mut harness = hotplug_harness(hotplug_config(false));
+    for id in [102, 103] {
+        let window = harness.mock_state.spawn_window(
+            TEST_PROCESS_ID,
+            EXT_WORKSPACE_ID,
+            id,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, 700, -EXT_DISPLAY_HEIGHT + 500),
+        );
+        harness
+            .world()
+            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+    }
+    harness.advance(Duration::from_millis(500));
+    let expected = set_hotplug_widths(&mut harness, 0.5);
+    let world = harness.world();
+    let floating = find_window_entity(102, world);
+    let fullscreen = find_window_entity(103, world);
+    let (strip_entity, display_entity) = world
+        .query::<(Entity, &LayoutStrip, &ChildOf)>()
+        .iter(world)
+        .find_map(|(entity, strip, parent)| {
+            (strip.id() == EXT_WORKSPACE_ID).then_some((entity, parent.parent()))
+        })
+        .expect("source strip");
+    world.entity_mut(floating).insert(Unmanaged::Floating);
+    let mut strip = world.get_mut::<LayoutStrip>(strip_entity).expect("strip");
+    strip.remove(fullscreen);
+    world.spawn((
+        LayoutStrip::fullscreen(30, fullscreen),
+        NativeFullscreenMarker {
+            layout_strip: strip_entity,
+            workspace_id: EXT_WORKSPACE_ID,
+            index: 2,
+        },
+        ChildOf(display_entity),
+        Position(Origin::new(0, -EXT_DISPLAY_HEIGHT)),
+    ));
+    harness.mock_state.update_window(103, |window| {
+        window.workspace_id = 30;
+        window.is_full_screen = true;
+    });
+    harness.advance(Duration::from_millis(500));
+    let world = harness.world();
+    let original =
+        [floating, fullscreen].map(|entity| world.get::<Bounds>(entity).expect("bounds").0.x);
+    unplug_hotplug_windows(&mut harness, &[100, 101, 102, 103], true);
+    let world = harness.world();
+    assert_hotplug_width_and_order(world, expected);
+    for (entity, width) in [floating, fullscreen].into_iter().zip(original) {
+        assert_eq!(world.get::<Bounds>(entity).expect("bounds").0.x, width);
+        assert_eq!(
+            world.get::<Window>(entity).expect("window").frame().width(),
+            width
+        );
+    }
+}
+
+#[test]
+fn test_hotplug_consumes_each_width_once_when_windows_arrive_late() {
+    let mut harness = hotplug_harness(hotplug_config(false));
+    let expected = set_hotplug_widths(&mut harness, 0.5);
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    });
+    harness.advance(Duration::from_millis(100));
+    harness
+        .mock_state
+        .update_window(100, |window| window.workspace_id = TEST_WORKSPACE_ID);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    // Finish the first resize animation, before the one-second verification pass.
+    harness.advance(Duration::from_millis(1100));
+    let world = harness.world();
+    let entity = find_window_entity(100, world);
+    assert!((world.get::<Window>(entity).expect("window").frame().width() - expected).abs() <= 2);
+    assert_eq!(
+        world
+            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .iter(world)
+            .count(),
+        1
+    );
+    harness
+        .mock_state
+        .update_window(101, |window| window.workspace_id = TEST_WORKSPACE_ID);
+    harness.advance(Duration::from_secs(3));
+    let world = harness.world();
+    for id in [100, 101] {
+        let entity = find_window_entity(id, world);
+        assert!(
+            (world.get::<Window>(entity).expect("window").frame().width() - expected).abs() <= 2
+        );
+        assert_on_workspace!(world, id, TEST_WORKSPACE_ID);
+    }
+    assert_eq!(
+        world
+            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .iter(world)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn test_hotplug_width_snapshot_expires_with_unresolved_orphan() {
+    let mut harness = hotplug_harness(hotplug_config(false));
+    set_hotplug_widths(&mut harness, 0.5);
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    });
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(1));
+    let world = harness.world();
+    assert_eq!(
+        world
+            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .iter(world)
+            .count(),
+        1
+    );
+    harness.advance(Duration::from_secs(31));
+    let world = harness.world();
+    assert_eq!(
+        world
+            .query::<&crate::ecs::display::OrphanedWindowWidths>()
+            .iter(world)
+            .count(),
+        0
+    );
+}
+
+const THIRD_DISPLAY_ID: u32 = 3;
+const THIRD_WORKSPACE_ID: u64 = 30;
+
+fn ext_display_bounds() -> IRect {
+    IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0)
+}
+
+fn third_display_bounds() -> IRect {
+    IRect::new(
+        0,
+        TEST_DISPLAY_HEIGHT,
+        EXT_DISPLAY_WIDTH,
+        TEST_DISPLAY_HEIGHT + EXT_DISPLAY_HEIGHT,
+    )
+}
+
+/// The harness adds the external display first, so it is the "next" display.
+fn with_stacked_displays(harness: TestHarness) -> TestHarness {
+    harness
+        .with_display(EXT_DISPLAY_ID, ext_display_bounds(), vec![EXT_WORKSPACE_ID])
+        .with_display(
+            THIRD_DISPLAY_ID,
+            third_display_bounds(),
+            vec![THIRD_WORKSPACE_ID],
+        )
+}
+
+fn window_commands(operation: Operation) -> Vec<Event> {
+    vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::Window(operation),
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ]
+}
+
+#[test]
+fn test_display_move_targets_the_named_display() {
+    with_stacked_displays(TestHarness::new().with_windows(1))
+        .on_iteration(1, |world, _state| {
+            assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+        })
+        .on_iteration(2, |world, _state| {
+            assert_on_workspace!(world, 0, THIRD_WORKSPACE_ID);
+            assert_not_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+            assert_not_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+        })
+        .run(window_commands(Operation::ToDisplay(
+            THIRD_DISPLAY_ID,
+            MoveFocus::Follow,
+        )));
+}
+
+#[test]
+fn test_display_send_moves_the_window_and_keeps_the_source_active() {
+    with_stacked_displays(TestHarness::new().with_windows(2))
+        .on_iteration(2, |world, state| {
+            assert_on_workspace!(world, 0, THIRD_WORKSPACE_ID);
+            assert_not_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+            assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+            assert_eq!(state.active_display(), TEST_DISPLAY_ID);
+        })
+        .run(window_commands(Operation::ToDisplay(
+            THIRD_DISPLAY_ID,
+            MoveFocus::Stay,
+        )));
+}
+
+#[test]
+fn test_display_move_to_an_unknown_display_keeps_the_window() {
+    with_stacked_displays(TestHarness::new().with_windows(1))
+        .on_iteration(3, |world, _state| {
+            assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+        })
+        .run(window_commands(Operation::ToDisplay(99, MoveFocus::Follow)));
+}
+
+#[test]
+fn test_vertical_swap_moves_to_the_nearest_display_in_that_direction() {
+    for (direction, workspace, other) in [
+        (Direction::South, THIRD_WORKSPACE_ID, EXT_WORKSPACE_ID),
+        (Direction::North, EXT_WORKSPACE_ID, THIRD_WORKSPACE_ID),
+    ] {
+        with_stacked_displays(TestHarness::new().with_windows(1))
+            .on_iteration(3, move |world, _state| {
+                assert_on_workspace!(world, 0, workspace);
+                assert_not_on_workspace!(world, 0, other);
+                assert_not_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+            })
+            .run(window_commands(Operation::Swap(direction)));
+    }
+}
+
+#[test]
+fn test_vertical_focus_moves_the_pointer_to_the_nearest_display_in_that_direction() {
+    for (direction, bounds) in [
+        (Direction::South, third_display_bounds()),
+        (Direction::North, ext_display_bounds()),
+    ] {
+        let label = format!("{direction:?}");
+        with_stacked_displays(TestHarness::new().with_windows(1))
+            .on_iteration(3, move |_world, state| {
+                let cursor = state.cursor_position();
+                assert!(
+                    bounds.contains(cursor),
+                    "focus {label} left the pointer at {cursor:?}, outside {bounds:?}"
+                );
+            })
+            .run(window_commands(Operation::Focus(direction)));
+    }
+}
+
+/// Regression: moving a window to an empty display right after a focus change
+/// (whose OS `WindowFocused` arrives asynchronously) must not let a mid-flight
+/// `SpaceChanged` or stale `DisplayChanged` yank the window back via
+/// `detect_moved_windows` while `SkyLight` still lists it on the source Space.
+#[test]
+fn test_next_display_survives_delayed_focus_and_space_changed() {
+    use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
+
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(12.0),
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(4)
+        .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID]);
+
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    // Focus left and back so the strip is still settling and the OS focus
+    // notification for window 3 is queued asynchronously.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(30));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::East)),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    // Before SkyLight migrates window 3 out of TEST_WORKSPACE_ID, the OS
+    // delivers SpaceChanged (and even a transient DisplayChanged still naming
+    // Display 1). ColumnInTransit must keep window 3 on the destination strip.
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(Duration::from_millis(20));
+    {
+        let world = harness.world();
+        let active_disp = world
+            .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+            .single(world)
+            .expect("active display")
+            .id();
+        let active_ws = world
+            .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+            .single(world)
+            .expect("active workspace")
+            .id();
+        assert_eq!(active_disp, EXT_DISPLAY_ID);
+        assert_eq!(active_ws, EXT_WORKSPACE_ID);
+    }
+
+    // Even if macOS transiently reports Display 1 active while Display 2 is
+    // empty, re-activating TEST_WORKSPACE_ID must not steal window 3 back.
+    harness.world().write_message(Event::DisplayChanged);
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 3, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 3, TEST_WORKSPACE_ID);
+    let frame = harness.mock_state.create_window(3).frame();
+    assert!(
+        ext_bounds.contains(frame.center()),
+        "window 3 must finish on Display 2 ({ext_bounds:?}), got {frame:?}"
+    );
+    assert_eq!(
+        frame.width(),
+        750,
+        "window 3 should keep its 400/1024 proportion on 1920px Display 2"
+    );
+}
+
+/// Regression: sending a window to an empty display while a `FullWidth`
+/// toggle-off resize is still animating must keep the window on the target
+/// display (even when `WindowFocused` + `SpaceChanged` arrive mid-flight) and
+/// scale its intended post-toggle width rather than its transient frame width.
+#[test]
+fn test_next_display_after_fullwidth_toggle_keeps_target_display_and_intended_width() {
+    use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
+
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(12.0),
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(4)
+        .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID]);
+
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    // Expand to FullWidth and toggle back to normal size, then send mid-resize.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::FullWidth),
+    });
+    harness.advance(Duration::from_millis(50));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::FullWidth),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 3 });
+    harness.advance(Duration::from_millis(20));
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 3, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 3, TEST_WORKSPACE_ID);
+    let active_disp = world
+        .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+        .single(world)
+        .expect("active display")
+        .id();
+    let active_ws = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .expect("active workspace")
+        .id();
+    assert_eq!(active_disp, EXT_DISPLAY_ID);
+    assert_eq!(active_ws, EXT_WORKSPACE_ID);
+    let frame = harness.mock_state.create_window(3).frame();
+    assert_eq!(
+        frame.width(),
+        750,
+        "window 3 must carry its intended pre-FullWidth ratio (400/1024 -> 750px), got {frame:?}"
+    );
+}
+
+/// Regression: `ToNextDisplay(MoveFocus::Stay)` must guard the moving window
+/// with `ColumnInTransit` so display migration or workspace reactivation while
+/// the window is mid-flight cannot pull it back onto the source display.
+#[test]
+fn test_next_display_send_survives_reconciliation_in_transit() {
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        ext_bounds,
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_secs(1));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Stay)),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    // SkyLight still lists window 0 in TEST_WORKSPACE_ID while it animates.
+    crate::ecs::display::migrate_moved_windows_across_displays(harness.world());
+    harness.advance(Duration::from_secs(1));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+}
+
+/// Regression: moving a window to an empty display updates both active markers
+/// immediately, allowing an immediate send-back without losing the window or
+/// letting the first move's 150ms `refresh_size` apply the other display's size.
+#[test]
+fn test_next_display_rapid_round_trip_keeps_window_and_skips_stale_resize() {
+    use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
+
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        ext_bounds,
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_secs(1));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness.advance(Duration::from_millis(50));
+    {
+        let world = harness.world();
+        assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+        let active_disp = world
+            .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+            .single(world)
+            .expect("active display")
+            .id();
+        let active_ws = world
+            .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+            .single(world)
+            .expect("active workspace")
+            .id();
+        assert_eq!(active_disp, EXT_DISPLAY_ID);
+        assert_eq!(active_ws, EXT_WORKSPACE_ID);
+    }
+
+    // Bounce straight back before the first move's 150ms refresh_size fires.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness.advance(Duration::from_secs(1));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+    let active_disp = world
+        .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+        .single(world)
+        .expect("active display")
+        .id();
+    let active_ws = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .expect("active workspace")
+        .id();
+    assert_eq!(active_disp, TEST_DISPLAY_ID);
+    assert_eq!(active_ws, TEST_WORKSPACE_ID);
+    let frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(
+        frame.height(),
+        TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT,
+        "stale refresh_size from Display 2 must not resize window 0 back to Display 2's height: {frame:?}"
+    );
+}
+
+#[test]
+fn test_attach_display_compacts_emptied_first_virtual_workspace() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::DisplayAdded {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_windows(4);
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    harness
+        .on_iteration(5, |_world, mut state| {
+            // Attach EXT_DISPLAY_ID and move [0, 1] from v0 of TEST_WORKSPACE_ID to EXT_WORKSPACE_ID.
+            state.add_display(
+                EXT_DISPLAY_ID,
+                IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+                vec![EXT_WORKSPACE_ID],
+            );
+            state.update_window(0, |w| w.workspace_id = EXT_WORKSPACE_ID);
+            state.update_window(1, |w| w.workspace_id = EXT_WORKSPACE_ID);
+        })
+        .on_iteration(6, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            let win2 = find_window_entity(2, world);
+            let win3 = find_window_entity(3, world);
+
+            let main_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == TEST_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            assert_eq!(
+                main_strips,
+                vec![(0, vec![win2, win3])],
+                "emptied v0 on source display must be removed and v1 compacted to v0"
+            );
+
+            let ext_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == EXT_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            assert_eq!(ext_strips, vec![(0, vec![win0, win1])]);
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_attach_display_moves_virtual_workspace_together() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::DisplayAdded {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_windows(4);
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    harness
+        .on_iteration(5, |world, mut state| {
+            // Before attaching EXT_DISPLAY_ID: [0, 1] on v0, [2, 3] on v1.
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            let win2 = find_window_entity(2, world);
+            let win3 = find_window_entity(3, world);
+
+            let v0 = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .find(|s| s.id() == TEST_WORKSPACE_ID && s.virtual_index == 0)
+                .expect("v0 on TEST_WORKSPACE_ID");
+            assert_eq!(v0.all_windows(), vec![win0, win1]);
+
+            let v1 = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .find(|s| s.id() == TEST_WORKSPACE_ID && s.virtual_index == 1)
+                .expect("v1 on TEST_WORKSPACE_ID");
+            assert_eq!(v1.all_windows(), vec![win2, win3]);
+
+            // Attach EXT_DISPLAY_ID and report both windows 2 and 3 on EXT_WORKSPACE_ID.
+            state.add_display(
+                EXT_DISPLAY_ID,
+                IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+                vec![EXT_WORKSPACE_ID],
+            );
+            state.update_window(2, |w| w.workspace_id = EXT_WORKSPACE_ID);
+            state.update_window(3, |w| w.workspace_id = EXT_WORKSPACE_ID);
+        })
+        .on_iteration(6, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            let win2 = find_window_entity(2, world);
+            let win3 = find_window_entity(3, world);
+
+            let main_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == TEST_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            assert_eq!(
+                main_strips,
+                vec![(0, vec![win0, win1])],
+                "source display should only have v0 with [0, 1] after v1 moved away"
+            );
+
+            let ext_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == EXT_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            assert_eq!(
+                ext_strips,
+                vec![(0, vec![win2, win3])],
+                "new display should receive [2, 3] together in its first virtual workspace v0"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_attach_display_only_moves_windows_reported_by_os() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::DisplayAdded {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    let mut harness = TestHarness::new().with_windows(4);
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    harness
+        .on_iteration(5, |_world, mut state| {
+            // Attach EXT_DISPLAY_ID, but macOS only reports window 2 (not 3) on EXT_WORKSPACE_ID.
+            state.add_display(
+                EXT_DISPLAY_ID,
+                IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+                vec![EXT_WORKSPACE_ID],
+            );
+            state.update_window(2, |w| w.workspace_id = EXT_WORKSPACE_ID);
+        })
+        .on_iteration(6, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            let win2 = find_window_entity(2, world);
+            let win3 = find_window_entity(3, world);
+
+            let mut main_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == TEST_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            main_strips.sort_by_key(|(idx, _)| *idx);
+            assert_eq!(
+                main_strips,
+                vec![(0, vec![win0, win1]), (1, vec![win3])],
+                "window 3 was not reported on the new display and must stay on v1 of main display"
+            );
+
+            let ext_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == EXT_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            assert_eq!(
+                ext_strips,
+                vec![(0, vec![win2])],
+                "only window 2 should move to the new display"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_fix_window_size_on_focus_only_after_display_change() {
+    use crate::ecs::{Bounds, VerifyWindowSize};
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::DisplayChanged,
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(2)
+        .on_iteration(0, |_world, state| {
+            // Silently change window 1's OS width without emitting WindowResized.
+            state.update_window(1, |window| {
+                window.frame.max.x = window.frame.min.x + 600;
+            });
+        })
+        .on_iteration(1, |world, _state| {
+            let win1 = find_window_entity(1, world);
+            assert_eq!(
+                world.get::<Bounds>(win1).expect("win1 bounds").0.x,
+                TEST_WINDOW_WIDTH,
+                "ordinary focus changes must not poll AX to re-read window size"
+            );
+            assert!(world.get::<VerifyWindowSize>(win1).is_none());
+        })
+        .on_iteration(2, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            assert!(
+                world.get::<VerifyWindowSize>(win0).is_some()
+                    && world.get::<VerifyWindowSize>(win1).is_some(),
+                "DisplayChanged only attaches VerifyWindowSize without immediately polling AX"
+            );
+            assert_eq!(
+                world.get::<Bounds>(win1).expect("win1 bounds").0.x,
+                TEST_WINDOW_WIDTH,
+                "already-focused window is not re-read until it next gains focus"
+            );
+        })
+        .on_iteration(3, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            assert!(
+                world.get::<VerifyWindowSize>(win0).is_none(),
+                "focusing window 0 consumes its VerifyWindowSize marker"
+            );
+            assert!(
+                world.get::<VerifyWindowSize>(win1).is_some(),
+                "window 1 keeps VerifyWindowSize until it gains focus"
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            let win1 = find_window_entity(1, world);
+            assert_eq!(
+                world.get::<Bounds>(win1).expect("win1 bounds").0.x,
+                600,
+                "focusing window 1 with VerifyWindowSize refreshes its Bounds from AX"
+            );
+            assert!(
+                world.get::<VerifyWindowSize>(win1).is_none(),
+                "window 1's VerifyWindowSize marker is removed after checking"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_remove_display_appends_strip_as_next_virtual_workspace() {
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(2)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::DisplayRemoved {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    harness
+        .on_iteration(0, |_world, state| {
+            // Unplug EXT_DISPLAY_ID; macOS moves windows 100 and 101 to TEST_WORKSPACE_ID.
+            state.remove_display(EXT_DISPLAY_ID);
+            state.update_window(100, |w| w.workspace_id = TEST_WORKSPACE_ID);
+            state.update_window(101, |w| w.workspace_id = TEST_WORKSPACE_ID);
+        })
+        .on_iteration(1, |world, _state| {
+            let win0 = find_window_entity(0, world);
+            let win1 = find_window_entity(1, world);
+            let win100 = find_window_entity(100, world);
+            let win101 = find_window_entity(101, world);
+
+            let mut main_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == TEST_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            main_strips.sort_by_key(|(idx, _)| *idx);
+            assert_eq!(
+                main_strips,
+                vec![(0, vec![win0, win1]), (1, vec![win100, win101])],
+                "windows from removed display must become the next virtual workspace (v1) on surviving display, not merged into v0"
+            );
+
+            let leftover_ext = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == EXT_WORKSPACE_ID)
+                .count();
+            assert_eq!(
+                leftover_ext, 0,
+                "emptied orphan strip from removed display should be despawned"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_remove_display_populates_empty_first_workspace_on_surviving_display() {
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            500,
+        )));
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 100 },
+        Event::DisplayRemoved {
+            display_id: EXT_DISPLAY_ID,
+        },
+    ];
+
+    harness
+        .on_iteration(0, |_world, state| {
+            // TEST_WORKSPACE_ID has no windows (empty v0); EXT_DISPLAY_ID has [100, 101].
+            state.remove_display(EXT_DISPLAY_ID);
+            state.update_window(100, |w| w.workspace_id = TEST_WORKSPACE_ID);
+            state.update_window(101, |w| w.workspace_id = TEST_WORKSPACE_ID);
+        })
+        .on_iteration(1, |world, _state| {
+            let win100 = find_window_entity(100, world);
+            let win101 = find_window_entity(101, world);
+
+            let main_strips: Vec<(u32, Vec<Entity>)> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|s| s.id() == TEST_WORKSPACE_ID)
+                .map(|s| (s.virtual_index, s.all_windows()))
+                .collect();
+            assert_eq!(
+                main_strips,
+                vec![(0, vec![win100, win101])],
+                "surviving display with empty v0 must have no empty first workspace after receiving strip from removed display"
+            );
         })
         .run(commands);
 }

@@ -7,7 +7,7 @@ use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
-use bevy::math::IRect;
+use bevy::math::{IRect, IVec2, Vec2};
 use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures_lite::future;
 use bevy::time::{Time, Timer, TimerMode};
@@ -23,9 +23,10 @@ use super::{
     RetryFrontSwitch, SpawnWindowTrigger, Timeout, VerifyWindowPosition,
 };
 
+use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
-use crate::ecs::layout::{Column, LayoutStrip};
+use crate::ecs::layout::{Column, LayoutStrip, StackItem};
 use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
@@ -33,15 +34,56 @@ use crate::ecs::{
     Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio,
     WindowProperties,
 };
-use crate::events::{Event, InputEvent};
+use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
-    Application, Display, Process, Window, WindowManager, WindowOS, bruteforce_windows,
+    Application, Display, Origin, Process, ProcessApi, Size, Window, WindowManager, WindowOS,
+    bruteforce_windows,
 };
-use crate::overlay::{FlashMessageManager, OverlayManager};
+use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorGroup, TabIndicatorManager};
 use crate::platform::input::TapHealth;
 use crate::platform::{PlatformCallbacks, WinID, WorkspaceId};
+use crate::tab_indicator::TabIndicatorLayout;
 
 const STALE_STRIP_REAP_INTERVAL_MS: u64 = 500;
+
+// Keep partially registered observers alive during slow AX startup.
+// A separate, low-frequency retry must not gate discovery of usable windows.
+#[derive(bevy::ecs::component::Component)]
+pub(super) struct PendingApplicationObservation;
+
+// Bounded post-launch recovery budget (in 1s ticks) for newly launched
+// processes and applications whose initial `FreshMarker` grace period expired
+// before readiness, observer registration, or their first window settled.
+#[derive(bevy::ecs::component::Component)]
+pub(crate) struct PendingWindowRecovery(u32);
+
+const WINDOW_RECOVERY_ATTEMPTS: u32 = 60;
+
+impl Default for PendingWindowRecovery {
+    fn default() -> Self {
+        Self(WINDOW_RECOVERY_ATTEMPTS)
+    }
+}
+
+type RecoverableApplications<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        Option<&'static Application>,
+        Option<&'static ChildOf>,
+        Option<&'static mut PendingWindowRecovery>,
+        Has<PendingApplicationObservation>,
+    ),
+    (
+        Without<Children>,
+        Without<FreshMarker>,
+        Or<(
+            With<PendingWindowRecovery>,
+            With<PendingApplicationObservation>,
+        )>,
+    ),
+>;
 
 /// Processes and applications still inside their spawn grace period, with the
 /// `FreshMarker` that says whether the spawn actually completed in time.
@@ -96,6 +138,24 @@ const LOOP_MAX_TIMEOUT_LOWPOWER_MS: u32 = 2000;
 const LOOP_MAX_TIMEOUT_MS: u32 = 500;
 const TAP_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const LOOP_TIMEOUT_STEP: u32 = 1;
+
+/// Backs the pump's poll timeout off after a quiet pass.
+///
+/// Grows by half of the current value (at least [`LOOP_TIMEOUT_STEP`]) up to
+/// `limit`. A fixed +1 ms step took ~500 passes, about two minutes, to climb
+/// from a reset to [`LOOP_MAX_TIMEOUT_MS`], and any event resets it, so on a
+/// normal desktop the cap was never reached: a window title changing once a
+/// second was enough to keep the whole schedule running ~30 times a second.
+/// Growing by half reaches the cap in 16 passes (~1.4 s) while keeping each
+/// wait to at most about half the time already spent idle, so the short
+/// free-running timers that fire shortly after an event are not pushed back by
+/// much.
+fn next_pump_timeout(timeout: u32, limit: u32) -> u32 {
+    let timeout = timeout.min(limit);
+    timeout
+        .saturating_add((timeout / 2).max(LOOP_TIMEOUT_STEP))
+        .min(limit)
+}
 
 /// How long [`pump_events`] may spend draining the incoming channel before it
 /// has to hand the frame back, and how many events it may take in one go.
@@ -229,7 +289,11 @@ pub(crate) fn add_existing_application(
     for (mut app, entity) in fresh_apps {
         let mut offscreen_windows = vec![];
 
-        if app.observe().is_ok_and(|result| result)
+        let observed = app.observe().is_ok_and(|result| result);
+        if !observed && let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_insert(PendingApplicationObservation);
+        }
+        if observed
             && let Ok((found_windows, offscreen)) = window_manager
                 .find_existing_application_windows(&mut app, &spaces, &config)
                 .inspect_err(|err| warn!("{err}"))
@@ -299,6 +363,9 @@ pub(crate) fn finish_setup(
 
     let mut focused_managed_window = false;
     for (mut strip, active_strip, _) in &mut workspaces {
+        if strip.virtual_index != 0 {
+            continue;
+        }
         debug!("space {}: before refresh {strip:?}", strip.id());
         let workspace_windows = window_manager
             .windows_in_workspace(strip.id())
@@ -339,7 +406,7 @@ pub(crate) fn finish_setup(
         }
         debug!("space {}: after refresh {strip:?}", strip.id());
 
-        if active_strip && let Some(entity) = strip.first().ok().and_then(|column| column.top()) {
+        if active_strip && let Some(entity) = strip.first() {
             commands.focus_entity(entity, true);
             focused_managed_window = true;
         }
@@ -361,6 +428,19 @@ pub(crate) fn finish_setup(
 
     commands.remove_resource::<Initializing>();
     commands.trigger(RestoreWindowState);
+}
+
+fn check_force_manage(config: &Config, process: &mut dyn ProcessApi) -> bool {
+    if config.should_force_manage_process(process) {
+        debug!(
+            "Forcing management of launched process '{}' despite unobservable policy.",
+            process.name()
+        );
+        process.force_manage(true);
+        true
+    } else {
+        false
+    }
 }
 
 /// Handles the event when a new application is launched. It creates a `Process` and `Application` object,
@@ -390,22 +470,22 @@ pub(super) fn add_launched_process(
             continue;
         }
 
-        if config.should_force_manage_process(process) {
-            debug!(
-                "Forcing management of launched process '{}' despite unobservable policy.",
-                process.name()
-            );
-            process.force_manage(true);
-        }
-
+        let forced = check_force_manage(&config, process);
         if !process.ready() {
-            continue;
+            // `ready()` may have just resolved `NSRunningApplication` for a
+            // process that lacked one at launch, making its bundle ID available
+            // for `manage = true` rules. Re-check once and retry readiness so
+            // force-managed accessory apps are adopted immediately without
+            // leaving an activationPolicy KVO observer behind.
+            if forced || !check_force_manage(&config, process) || !process.ready() {
+                continue;
+            }
         }
 
         if children {
             // Process already has an attached Application, so finish.
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<FreshMarker>();
+                entity_commands.try_remove::<(FreshMarker, PendingWindowRecovery)>();
             }
             continue;
         }
@@ -415,18 +495,42 @@ pub(super) fn add_launched_process(
             continue;
         };
 
-        if app.observe().is_ok_and(|good| good) {
-            let timeout = Timeout::new(
-                APP_OBSERVABLE_TIMEOUT,
-                Some(format!(
-                    "{app} did not become observable in {}s.",
-                    APP_OBSERVABLE_TIMEOUT.as_secs()
-                )),
-                &mut commands,
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<(FreshMarker, PendingWindowRecovery)>();
+        }
+
+        // Process readiness precedes usable AX during Emacs startup.
+        // Keep this Application even when subscriptions fail; poll windows separately.
+        let observed = app.observe().is_ok_and(|good| good);
+        let timeout = Timeout::new(
+            APP_OBSERVABLE_TIMEOUT,
+            Some(format!(
+                "{app} did not become observable in {}s.",
+                APP_OBSERVABLE_TIMEOUT.as_secs()
+            )),
+            &mut commands,
+        );
+        // Timing out AX discovery must not destroy the app's
+        // observer. Slow Emacs startup can outlast this grace period.
+        let timeout = Timeout {
+            on_expire: Some(|entity| {
+                entity.try_remove::<(FreshMarker, Timeout)>();
+            }),
+            ..timeout
+        };
+        let mut entity_commands = commands.spawn((
+            app,
+            FreshMarker,
+            PendingWindowRecovery::default(),
+            timeout,
+            ChildOf(entity),
+        ));
+        if !observed {
+            entity_commands.insert(PendingApplicationObservation);
+            debug!(
+                "retaining application with pending observers {}",
+                process.name()
             );
-            commands.spawn((app, FreshMarker, timeout, ChildOf(entity)));
-        } else {
-            debug!("failed to register some observers {}", process.name());
         }
     }
 }
@@ -470,6 +574,62 @@ pub(super) fn add_launched_application(
             debug!("removing FreshMarker from {entity}: windows already created via AXCreated");
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_remove::<FreshMarker>();
+            }
+        }
+    }
+}
+
+/// Retry on the retained Application, preserving already registered callbacks.
+pub(super) fn retry_application_observers(
+    mut apps: Populated<(Entity, &mut Application), With<PendingApplicationObservation>>,
+    mut commands: Commands,
+) {
+    for (entity, mut app) in &mut apps {
+        if app.observe().is_ok_and(|ready| ready) {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<PendingApplicationObservation>();
+            }
+            debug!("application observers ready for pid {}", app.pid());
+        }
+    }
+}
+
+// Creation notifications can arrive while AX is unresponsive,
+// or before update_frame can read a usable rect. Retaining an observer alone
+// cannot replay that event. Retry newly launched applications with no managed
+// children at one-second intervals for a bounded recovery window, and despawn
+// headless or permanently unobservable processes once that window expires.
+pub(super) fn recover_windowless_applications(
+    mut apps: RecoverableApplications,
+    config: Res<Config>,
+    mut commands: Commands,
+) {
+    for (entity, app, child_of, recovery, pending_observation) in &mut apps {
+        if let Some(app) = app {
+            let windows = app.window_list(&config);
+            if !windows.is_empty() {
+                commands.trigger(SpawnWindowTrigger(windows));
+                continue;
+            }
+        }
+        if let Some(mut recovery) = recovery {
+            recovery.0 = recovery.0.saturating_sub(1);
+            if recovery.0 > 0 {
+                continue;
+            }
+            let despawn_target = if app.is_none() {
+                Some(entity)
+            } else if pending_observation {
+                Some(child_of.map_or(entity, ChildOf::parent))
+            } else {
+                None
+            };
+            if let Some(target) = despawn_target {
+                if let Ok(mut entity_commands) = commands.get_entity(target) {
+                    entity_commands.try_despawn();
+                }
+            } else if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<PendingWindowRecovery>();
             }
         }
     }
@@ -574,6 +734,30 @@ pub(super) fn retry_front_switch(
 /// scroll integrator's `MAX_STEP_SECS`) so the wakeup frame steps smoothly.
 const MAX_ANIMATION_STEP_SECS: f64 = 1.0 / 30.0;
 
+/// Keep fractional progress between OS pixel writes. Rounding the integrator's
+/// input every frame otherwise discards small steps and can stall indefinitely.
+#[derive(Default)]
+pub(super) struct AnimationProgress {
+    precise: Vec2,
+    written: IVec2,
+}
+
+impl AnimationProgress {
+    fn step(&mut self, current: IVec2, target: IVec2, t: f32, reset: bool) -> (IVec2, bool) {
+        if reset || self.written != current {
+            self.precise = current.as_vec2();
+        }
+        self.precise = self.precise.lerp(target.as_vec2(), t);
+        let finished = (target.as_vec2() - self.precise).length() <= ANIAMTE_SNAP_THRESHOLD;
+        self.written = if finished {
+            target
+        } else {
+            self.precise.round().as_ivec2()
+        };
+        (self.written, finished)
+    }
+}
+
 /// Animates window movement.
 /// Fraction of the remaining distance an exponential ease-out consumes in a
 /// frame, given a decay `rate` (per second) and the frame's `delta` in seconds.
@@ -601,38 +785,43 @@ fn ease_out_factor(rate: f64, delta: f64) -> f32 {
 /// * `commands` - Bevy commands to remove the `RepositionMarker` when animation is complete.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn animate_entities(
-    animate: Populated<(&mut Position, Entity, &RepositionMarker)>,
+    animate: Populated<(
+        &mut Position,
+        Entity,
+        bevy::ecs::change_detection::Ref<RepositionMarker>,
+    )>,
     time: Res<Time>,
     config: Res<Config>,
     mut commands: Commands,
+    mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
+    progress.retain(|entity, _| animate.contains(*entity));
     // Frame-rate-independent exponential smoothing (ease-out).
     // `animation_speed` is the decay rate (per second); higher = snappier.
     let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
 
     animate
         .into_iter()
-        .for_each(|(mut position, entity, RepositionMarker(origin))| {
-            let target = origin.as_vec2();
-            let current = position.0.as_vec2();
-            let lerped = current.lerp(target, t);
-
-            // Snap once we're within a pixel of the target (or after one effectively-
-            // complete tick), so the marker is dropped promptly.
-            let finished = (target - lerped).length() <= ANIAMTE_SNAP_THRESHOLD;
-            let new_pos = if finished {
-                *origin
-            } else {
-                lerped.round().as_ivec2()
-            };
+        .for_each(|(mut position, entity, marker)| {
+            let origin = &marker.0;
+            let (new_pos, finished) =
+                progress
+                    .entry(entity)
+                    .or_default()
+                    .step(position.0, *origin, t, marker.is_added());
 
             trace!(
                 "entity {entity} source {} dest {origin} t {t:.3} moving to {new_pos}",
                 position.0,
             );
-            position.0 = new_pos;
-            if finished && let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<RepositionMarker>();
+            if position.0 != new_pos {
+                position.0 = new_pos;
+            }
+            if finished {
+                progress.remove(&entity);
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    entity_commands.try_remove::<RepositionMarker>();
+                }
             }
         });
 }
@@ -649,51 +838,68 @@ pub(super) fn animate_entities(
 /// * `commands` - Bevy commands to remove the `ResizeMarker` when resizing is complete.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn animate_resize_entities(
-    animate: Populated<(&mut Bounds, Entity, &ResizeMarker)>,
+    animate: Populated<(
+        &mut Bounds,
+        Entity,
+        bevy::ecs::change_detection::Ref<ResizeMarker>,
+    )>,
     time: Res<Time>,
     config: Res<Config>,
     mut commands: Commands,
+    mut progress: Local<EntityHashMap<AnimationProgress>>,
 ) {
+    progress.retain(|entity, _| animate.contains(*entity));
     // Matches animate_entities: exponential ease-out, frame-rate independent.
     let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
 
     animate
         .into_iter()
-        .for_each(|(mut bounds, entity, ResizeMarker(size))| {
-            let target = size.as_vec2();
-            let current = bounds.0.as_vec2();
-            let lerped = current.lerp(target, t);
-
-            let finished = (target - lerped).length() <= ANIAMTE_SNAP_THRESHOLD;
-            let new_size = if finished {
-                *size
-            } else {
-                lerped.round().as_ivec2()
-            };
+        .for_each(|(mut bounds, entity, marker)| {
+            let size = &marker.0;
+            let (new_size, finished) =
+                progress
+                    .entry(entity)
+                    .or_default()
+                    .step(bounds.0, *size, t, marker.is_added());
 
             trace!(
                 "entity {entity} source {} dest {size} t {t:.3} resizing to {new_size}",
                 bounds.0,
             );
-            bounds.0 = new_size;
-            if finished && let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<ResizeMarker>();
+            if bounds.0 != new_size {
+                bounds.0 = new_size;
+            }
+            if finished {
+                progress.remove(&entity);
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    entity_commands.try_remove::<ResizeMarker>();
+                }
             }
         });
 }
 
-/// Republishes the pointer and gesture events onto [`InputEvent`], so the input
-/// systems do not have to sift the whole stream for them every frame.
+/// Republishes the pointer, gesture, and overview events onto [`InputEvent`]
+/// and [`OverviewEvent`] so downstream systems do not have to sift the whole
+/// stream for them every frame.
 ///
 /// Runs right after [`pump_events`], which is what puts this frame's events on
 /// the stream in the first place.
 pub(crate) fn demux_input_events(
     mut messages: MessageReader<Event>,
     mut input: MessageWriter<InputEvent>,
+    mut overview: MessageWriter<OverviewEvent>,
+    overview_phase: Option<Res<crate::ecs::overview::OverviewPhase>>,
 ) {
+    let mut overview_active = overview_phase.is_some_and(|phase| phase.is_active());
     for event in messages.read() {
         if event.is_input() {
             input.write(InputEvent(event.clone()));
+        }
+        if event.is_overview() {
+            overview_active = true;
+            overview.write(OverviewEvent(event.clone()));
+        } else if overview_active && event.invalidates_overview() {
+            overview.write(OverviewEvent(event.clone()));
         }
     }
 }
@@ -706,6 +912,7 @@ pub(crate) fn pump_events(
     incoming_events: Option<NonSend<Receiver<Event>>>,
     platform: Option<NonSendMut<Pin<Box<PlatformCallbacks>>>>,
     activity: FrameActivity,
+    active_display: Query<&Display, With<ActiveDisplayMarker>>,
     mut timeout: Local<u32>,
     mut last_tap_check: Local<Option<Instant>>,
 ) {
@@ -714,11 +921,13 @@ pub(crate) fn pump_events(
         return;
     };
 
-    // Deliberately not paced to a frame period: waiting a full period put a
-    // floor under how soon a pump could start, so an event landing right after
-    // one returned had to wait out the rest of it. That latency is worse than
-    // the redundant work skipping the wait costs.
-    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0);
+    // Paced passes wait for the display. Idle passes retain the event-driven
+    // timeout so input or IPC can wake them immediately.
+    let paced_display = activity
+        .has_layout_motion()
+        .then(|| active_display.single().ok().map(Display::id))
+        .flatten();
+    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0, paced_display);
 
     let deadline = Instant::now() + PUMP_BUDGET;
     let mut received_events = Vec::new();
@@ -773,7 +982,13 @@ pub(crate) fn pump_events(
         } else {
             LOOP_MAX_TIMEOUT_MS
         };
-        *timeout = timeout.min(timeout_limit) + LOOP_TIMEOUT_STEP;
+        *timeout = next_pump_timeout(*timeout, timeout_limit);
+        if let Some(restore_ms) = crate::manager::next_enhanced_ui_restore_timeout_ms() {
+            *timeout = (*timeout).min(restore_ms);
+        }
+        if let Some(desktop_poll_ms) = activity.desktop_poll_timeout_ms() {
+            *timeout = (*timeout).min(desktop_poll_ms);
+        }
     } else {
         // Still backed up: come straight back rather than sleeping on it.
         *timeout = LOOP_TIMEOUT_STEP;
@@ -795,6 +1010,7 @@ pub(crate) fn pump_events(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn window_resized_update_frame(
     mut messages: MessageReader<Event>,
+    drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizableWindows,
     mut workspaces: Query<(&LayoutStrip, &mut Position)>,
 ) {
@@ -816,15 +1032,21 @@ pub(super) fn window_resized_update_frame(
         // and `animate_resize_entities` is still stepping toward it, so reading
         // the echo in here would fight the animation producing that difference.
         // Only a resize we did not initiate is new information.
-        if resizing {
+        if resizing || drag.holds(entity) {
+            continue;
+        }
+        let active_strip = workspaces
+            .iter_mut()
+            .find(|(strip, _)| strip.contains(entity));
+        if active_strip
+            .as_ref()
+            .is_some_and(|(strip, _)| strip.is_parked_tab(entity))
+        {
             continue;
         }
         let Ok(new_frame) = window.update_frame() else {
             continue;
         };
-        let active_strip = workspaces
-            .iter_mut()
-            .find(|(strip, _)| strip.contains(entity));
         let tabbed = active_strip
             .as_ref()
             .is_some_and(|strip| strip.0.tabbed(entity));
@@ -904,11 +1126,40 @@ pub(crate) fn window_moved_update_frame(
     }
 }
 
+/// Spawns a process that was already running at startup. One that isn't
+/// Regular yet, such as an app keeping its Dock icon hidden while it sits in
+/// the menu bar, is kept with its activation policy watched (`ready` arms
+/// that), so it is adopted when it turns Regular, as a launched one is.
+pub(crate) fn spawn_initial_process(mut process: BProcess, forced: bool, commands: &mut Commands) {
+    if process.is_observable() || forced {
+        if forced {
+            debug!(
+                "Forcing management of existing process '{}' despite unobservable policy.",
+                process.name()
+            );
+            process.force_manage(true);
+        } else {
+            debug!("Adding existing process {}", process.name());
+        }
+        commands.spawn((ExistingMarker, process));
+    } else if process.ready() {
+        // Turned Regular since `is_observable` asked.
+        commands.spawn((ExistingMarker, process));
+    } else {
+        debug!(
+            "Existing application '{}' is not observable yet, watching its activation policy.",
+            process.name(),
+        );
+        commands.spawn(process);
+    }
+}
+
 pub(crate) fn gather_initial_processes(
     receiver: Option<NonSendMut<Receiver<Event>>>,
     existing_config: Option<Res<Config>>,
     mut displays: Query<&mut Display>,
     mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
 ) {
     let Some(receiver) = receiver else {
         // Probably running in a mock environment, ignore.
@@ -916,31 +1167,72 @@ pub(crate) fn gather_initial_processes(
     };
     let mut initial_processes: Vec<BProcess> = Vec::new();
     let mut toml_config = None;
+    let mut exiting = false;
     loop {
-        match receiver.recv().expect("error reading initial processes") {
-            Event::ProcessesLoaded | Event::Exit => break,
-            Event::ApplicationLaunched { psn, observer } => {
-                let process: BProcess = Process::new(&psn, observer.clone()).into();
-                if process.pid() != 0 {
-                    initial_processes.push(process);
-                } else {
-                    debug!("Skipping process with PID 0 (likely kernel_task).");
+        match receiver.recv() {
+            Ok(Event::ProcessesLoaded) => break,
+            Ok(
+                Event::Exit
+                | Event::Command {
+                    command: Command::Quit,
+                },
+            ) => {
+                exiting = true;
+            }
+            Err(_) => {
+                exiting = true;
+                break;
+            }
+            Ok(Event::ApplicationLaunched { psn, observer }) => {
+                if !exiting {
+                    let process: BProcess = Process::new(&psn, observer.clone()).into();
+                    if process.pid() != 0 {
+                        initial_processes.push(process);
+                    } else {
+                        debug!("Skipping process with PID 0 (likely kernel_task).");
+                    }
                 }
             }
-            Event::InitialConfig(config) => {
+            Ok(Event::InitialConfig(config)) => {
                 toml_config = Some(config);
             }
-            event => warn!("Stray event during initial process gathering: {event:?}"),
+            Ok(event) => warn!("Stray event during initial process gathering: {event:?}"),
         }
+    }
+
+    // Always ensure `Config` is present even when exiting: Bevy runs the rest
+    // of `Startup` (`initialise_workspaces`) and the first frame before
+    // `autorelease_runner` checks `app.should_exit()`.
+    //
+    // The input event tap holds its own clone of the `Config` handle from
+    // `InitialConfig` and reads swipe/scroll settings off it per event. A Lua
+    // `paneru.setup{...}` builds a fresh handle, so its settings must be
+    // published into the tap's existing handle rather than replacing it, or
+    // gestures would keep reading stale settings.
+    match (existing_config.as_deref(), toml_config.clone()) {
+        #[cfg(feature = "lua")]
+        (Some(lua_config), Some(shared)) => {
+            shared.replace_inner_from(lua_config);
+            commands.insert_resource(shared);
+        }
+        (None, Some(config)) => commands.insert_resource(config),
+        (None, None) if exiting => {
+            if let Ok(defaults) = Config::defaults() {
+                commands.insert_resource(defaults);
+            }
+        }
+        _ => {}
+    }
+
+    if exiting {
+        exit.write(AppExit::Success);
+        return;
     }
 
     // A Lua `paneru.setup{...}` config is inserted at build time and wins; the
     // TOML config drained from the channel is only the fallback. Use whichever
     // is authoritative for the force-manage and menubar decisions below.
-    let effective = existing_config
-        .as_deref()
-        .cloned()
-        .or_else(|| toml_config.clone());
+    let effective = existing_config.as_deref().cloned().or(toml_config);
 
     if let Some(config) = &effective {
         let height = config.menubar_height();
@@ -949,43 +1241,11 @@ pub(crate) fn gather_initial_processes(
         }
     }
 
-    while let Some(mut process) = initial_processes.pop() {
+    while let Some(process) = initial_processes.pop() {
         let forced = effective
             .as_ref()
             .is_some_and(|c| c.should_force_manage_process(&**process));
-
-        if process.is_observable() || forced {
-            if forced {
-                debug!(
-                    "Forcing management of existing process '{}' despite unobservable policy.",
-                    process.name()
-                );
-                process.force_manage(true);
-            } else {
-                debug!("Adding existing process {}", process.name());
-            }
-            commands.spawn((ExistingMarker, process));
-        } else {
-            debug!(
-                "Existing application '{}' is not observable, ignoring it.",
-                process.name(),
-            );
-        }
-    }
-
-    // The input event tap holds its own clone of the `Config` handle from
-    // `InitialConfig` and reads swipe/scroll settings off it per event. A Lua
-    // `paneru.setup{...}` builds a fresh handle, so its settings must be
-    // published into the tap's existing handle rather than replacing it, or
-    // gestures would keep reading stale settings.
-    match (existing_config.as_deref(), toml_config) {
-        #[cfg(feature = "lua")]
-        (Some(lua_config), Some(shared)) => {
-            shared.replace_inner_from(lua_config);
-            commands.insert_resource(shared);
-        }
-        (None, Some(config)) => commands.insert_resource(config),
-        _ => {}
+        spawn_initial_process(process, forced, &mut commands);
     }
 }
 
@@ -1002,6 +1262,7 @@ pub(super) fn update_overlays(
     windows: Windows,
     applications: Query<&Application>,
     overlay_mgr: Option<NonSendMut<OverlayManager>>,
+    drag: Option<Res<crate::ecs::drag::WindowDrag>>,
     mission_control_active: Res<MissionControlActive>,
     config: Res<Config>,
     theme: Option<Res<SystemTheme>>,
@@ -1018,13 +1279,17 @@ pub(super) fn update_overlays(
     let dim_opacity = config.dim_inactive_opacity();
     let border_enabled = config.border_active_window();
 
-    // Hide overlays during swipe, mission control, native fullscreen spaces,
-    // or briefly after a space change (macOS space-switch animation).
+    // Hide overlays during swipe, title-bar drag, mission control, native
+    // fullscreen spaces, or briefly after a space change (macOS space-switch animation).
     let Some((swiping, active_strip)) = active_workspace.iter().next() else {
         return;
     };
 
-    if swiping || mission_control_active.0 || active_strip.is_fullscreen() {
+    if swiping
+        || drag.is_some_and(|drag| drag.dragging())
+        || mission_control_active.0
+        || active_strip.is_fullscreen()
+    {
         overlay_mgr.hide_all();
         return;
     }
@@ -1110,15 +1375,119 @@ pub(super) fn update_overlays(
     );
 }
 
+/// Rebuilds the tab indicators, one per tabbed `Column::Stack` on each
+/// display's active workspace.
+pub(super) fn update_tab_indicators(
+    active_strips: Query<(Has<Scrolling>, &LayoutStrip, &ChildOf), With<ActiveWorkspaceMarker>>,
+    displays: Query<(&Display, Option<&crate::ecs::DockPosition>)>,
+    windows: Windows,
+    tab_indicator_mgr: Option<NonSendMut<TabIndicatorManager>>,
+    mission_control_active: Res<MissionControlActive>,
+    config: Res<Config>,
+) {
+    let Some(mut manager) = tab_indicator_mgr else {
+        return;
+    };
+
+    if !config.tab_indicator_enabled() || mission_control_active.0 {
+        manager.remove_all();
+        return;
+    }
+
+    let layout = TabIndicatorLayout {
+        position: config.tab_indicator_position(),
+        #[allow(clippy::cast_possible_truncation)]
+        width: config.tab_indicator_width() as i32,
+        #[allow(clippy::cast_possible_truncation)]
+        gap: config.tab_indicator_gap() as i32,
+        #[allow(clippy::cast_possible_truncation)]
+        segment_gap: config.tab_indicator_segment_gap() as i32,
+    };
+
+    let sliver_width = config.sliver_width();
+    let mut groups = Vec::new();
+    for (swiping, strip, child_of) in &active_strips {
+        if swiping || !strip.has_tabbed_stacks() || strip.is_fullscreen() {
+            continue;
+        }
+        let Ok((display, dock)) = displays.get(child_of.parent()) else {
+            continue;
+        };
+        let viewport = display.actual_display_bounds(dock, &config);
+        for column in strip.columns() {
+            let Column::Stack(items) = column else {
+                continue;
+            };
+            let Some(first) = column.top() else {
+                continue;
+            };
+            let Some(active_entity) = strip.active_tab(first) else {
+                continue;
+            };
+            let Some(active_window) = windows.get(active_entity) else {
+                continue;
+            };
+
+            // `Window::frame()` includes padding; strip it as `update_overlays`
+            // does, or the indicator drifts toward the neighboring column.
+            let frame = active_window.frame();
+            let h_pad = active_window.horizontal_padding();
+            let v_pad = active_window.vertical_padding();
+            let column_rect = IRect::from_corners(
+                frame.min + Origin::new(h_pad, v_pad),
+                frame.max - Origin::new(h_pad, v_pad),
+            );
+
+            // Skip columns scrolled out of the viewport (beyond the
+            // off-screen sliver).
+            if !crate::tab_indicator::column_is_visible(column_rect, viewport, sliver_width) {
+                continue;
+            }
+
+            let mut active_index = None;
+            let mut window_ids = Vec::with_capacity(items.len());
+            for (idx, entity) in items.iter().flat_map(StackItem::window_iter).enumerate() {
+                let Some(window) = windows.get(entity) else {
+                    window_ids.clear();
+                    break;
+                };
+                if entity == active_entity {
+                    active_index = Some(idx);
+                }
+                window_ids.push(window.id());
+            }
+            let Some(active_index) = active_index.filter(|_| window_ids.len() >= 2) else {
+                continue;
+            };
+
+            groups.push(TabIndicatorGroup {
+                column_rect,
+                window_ids,
+                active_index,
+            });
+        }
+    }
+
+    manager.update(
+        &groups,
+        &layout,
+        config.tab_indicator_active_color(),
+        config.tab_indicator_inactive_color(),
+    );
+}
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
-    mut moved_windows: Populated<(&mut Window, &Position), Changed<Position>>,
+    drag: Res<crate::ecs::drag::WindowDrag>,
+    mut moved_windows: Populated<(Entity, &mut Window, &Position), Changed<Position>>,
 ) {
     // Sequential on the system thread (main, SingleThreadedExecutor).
     // `par_iter_mut` hops to ComputeTaskPool; Firefox/Zen AX from a worker
     // thread lands about a second late while Spotify has already moved.
-    for (mut window, position) in &mut moved_windows {
-        window.reposition(position.0);
+    for (entity, mut window, position) in &mut moved_windows {
+        if !drag.holds(entity) {
+            objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+        }
     }
 }
 
@@ -1226,55 +1595,114 @@ pub(super) fn reap_stale_strip_windows(
     *suspects = missing;
 }
 
+/// Resizes windows whose `Bounds` changed, keeping each one's width as a
+/// share of the display its strip is on: a strip on the display without
+/// focus is sized for its own, and a share of the other would grow or shrink
+/// the window wherever it went next. A window in no strip is of the active
+/// display.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
+    drag: Res<crate::ecs::drag::WindowDrag>,
     active_display: ActiveDisplay,
-    mut resized_windows: Populated<(&mut Window, &Bounds, &mut WidthRatio), Changed<Bounds>>,
+    strips: Query<(&LayoutStrip, &ChildOf)>,
+    displays: Query<&Display>,
+    mut resized_windows: Populated<
+        (Entity, &mut Window, &Bounds, &mut WidthRatio),
+        Changed<Bounds>,
+    >,
 ) {
-    let display_bounds = active_display.bounds();
-    for (mut window, size, mut width_ratio) in &mut resized_windows {
-        width_ratio.0 = f64::from(size.0.x) / f64::from(display_bounds.width());
-        window.resize(size.0);
+    let fallback = active_display.bounds().width();
+    let widths: EntityHashMap<i32> = resized_windows
+        .iter()
+        .map(|(entity, ..)| {
+            let width = strips
+                .iter()
+                .find(|(strip, _)| strip.contains(entity))
+                .and_then(|(_, parent)| displays.get(parent.parent()).ok())
+                .map_or(fallback, |display| display.bounds().width());
+            (entity, width)
+        })
+        .collect();
+    // Sequential for the same reason as `commit_window_position`.
+    for (entity, mut window, size, mut width_ratio) in &mut resized_windows {
+        if drag.holds(entity) {
+            continue;
+        }
+        let width = widths.get(&entity).copied().unwrap_or(fallback);
+        width_ratio.0 = f64::from(size.0.x) / f64::from(width);
+        objc2::rc::autoreleasepool(|_| window.resize(size.0));
     }
+}
+
+/// Re-enables `AXEnhancedUserInterface` on apps whose windows stopped moving.
+/// Window operations leave it disabled for a short while after the last one so
+/// an animation does not toggle it every frame; this hands it back afterwards.
+/// Gated on [`crate::manager::enhanced_ui_restore_pending`], so it only runs
+/// while a restoration is owed.
+pub(super) fn restore_enhanced_ui() {
+    crate::manager::restore_deferred_enhanced_ui(false);
 }
 
 /// Restores user-visible window state before Paneru shuts down: clears any
 /// brightness dim, removes the dim/border overlay window, and centers every
-/// managed window on the display its frame center falls in.
-pub(super) fn cleanup_on_exit(
+/// tiled window on its own display: the one whose strip holds it, else the
+/// one its frame center falls in. A hidden workspace's windows are parked off
+/// screen, where their centers lie in another display or in none. Hidden apps'
+/// windows still hold tiled frames, so they are centered too. Floating and
+/// minimized windows stay where they are.
+pub(crate) fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
-    mut all_windows: Query<&mut Window>,
+    mut all_windows: Query<(Entity, &mut Window, Option<&Unmanaged>)>,
+    strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut overlay_mgr: Option<NonSendMut<OverlayManager>>,
+    mut tab_indicator_mgr: Option<NonSendMut<TabIndicatorManager>>,
 ) {
     for _ in exit_events.read() {
-        let ids = all_windows.iter().map(|w| w.id()).collect::<Vec<_>>();
+        let ids = all_windows
+            .iter()
+            .map(|(_, w, _)| w.id())
+            .collect::<Vec<_>>();
         info!("exit cleanup: restoring {} window(s)", ids.len());
         window_manager.dim_windows(&ids, 0.0);
 
         if let Some(ref mut overlay_mgr) = overlay_mgr {
             overlay_mgr.remove_all();
         }
+        if let Some(ref mut tab_indicator_mgr) = tab_indicator_mgr {
+            tab_indicator_mgr.remove_all();
+        }
 
         let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
         if display_bounds.is_empty() {
+            crate::manager::restore_deferred_enhanced_ui(true);
             return;
         }
 
-        for mut window in &mut all_windows {
+        for (entity, mut window, unmanaged) in &mut all_windows {
             window.release_ax_lock();
+            if matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)) {
+                continue;
+            }
             let frame = window.frame();
             let center = frame.center();
-            let bounds = display_bounds
+            let bounds = strips
                 .iter()
-                .find(|b| {
-                    center.x >= b.min.x
-                        && center.x <= b.max.x
-                        && center.y >= b.min.y
-                        && center.y <= b.max.y
+                .find(|(strip, _)| strip.contains(entity))
+                .and_then(|(_, parent)| displays.get(parent.parent()).ok())
+                .map(Display::bounds)
+                .or_else(|| {
+                    display_bounds
+                        .iter()
+                        .find(|b| {
+                            center.x >= b.min.x
+                                && center.x <= b.max.x
+                                && center.y >= b.min.y
+                                && center.y <= b.max.y
+                        })
+                        .copied()
                 })
-                .copied()
                 .unwrap_or(display_bounds[0]);
 
             let mut size = frame.size();
@@ -1299,6 +1727,9 @@ pub(super) fn cleanup_on_exit(
             );
             window.reposition(origin);
         }
+        // Hand back every flag the moves above (or a cut-short animation)
+        // left disabled: nothing will run the delayed restoration after this.
+        crate::manager::restore_deferred_enhanced_ui(true);
     }
 }
 
@@ -1424,6 +1855,26 @@ fn app_shows_window(ax_window_ids: &[WinID], on_screen: &[WinID], window_id: Win
         && (ax_window_ids.is_empty() || ax_window_ids.contains(&window_id))
 }
 
+/// One settled column top on the active strip, collected before any OS/AX queries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ColumnTopCandidate {
+    entity: Entity,
+    window_id: WinID,
+    position: Origin,
+    bounds: Size,
+    app: Entity,
+    is_single: bool,
+}
+
+impl ColumnTopCandidate {
+    fn shares_frame_with(&self, other: &Self) -> bool {
+        self.entity != other.entity
+            && self.app == other.app
+            && self.position.chebyshev_distance(other.position) <= 1
+            && self.bounds.chebyshev_distance(other.bounds) <= 1
+    }
+}
+
 /// Folds a background native tab that ended up in a column of its own back into
 /// the column of the tab that is actually showing.
 ///
@@ -1444,6 +1895,7 @@ pub(crate) fn regroup_stray_native_tabs(
     mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     window_manager: Res<WindowManager>,
     mission_control: Res<MissionControlActive>,
+    mut last_snapshot: Local<Vec<ColumnTopCandidate>>,
     mut commands: Commands,
 ) {
     if mission_control.0 {
@@ -1455,81 +1907,99 @@ pub(crate) fn regroup_stray_native_tabs(
     else {
         return;
     };
+
+    // Column tops only: a window sharing a column is already grouped, and
+    // stacked siblings never share a frame. Only a column of its own can be a
+    // stray: pulling a window out of a stack or an existing tab group would
+    // break a grouping the user set up.
+    let candidates = strip
+        .columns()
+        .filter_map(|column| {
+            let is_single = matches!(column, Column::Single(_));
+            let entity = column.top()?;
+            let (_, window, Position(position), Bounds(bounds), child) =
+                windows.get(entity).ok()?;
+            Some(ColumnTopCandidate {
+                entity,
+                window_id: window.id(),
+                position: *position,
+                bounds: *bounds,
+                app: child.parent(),
+                is_single,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    if *last_snapshot == candidates {
+        return;
+    }
+
+    // Pre-filter in pure ECS before making any WindowServer or Accessibility IPC
+    // calls: only apps that actually have a `Column::Single` sharing its frame
+    // with another column top of the same app can possibly have a stray tab.
+    let has_overlapping_stray = candidates.iter().any(|stray| {
+        stray.is_single
+            && candidates
+                .iter()
+                .any(|other| stray.shares_frame_with(other))
+    });
+    last_snapshot.clone_from(&candidates);
+    if !has_overlapping_stray {
+        return;
+    }
+
     let Some(on_screen) = window_manager.windows_on_screen() else {
         return;
     };
 
-    // Column tops only: a window sharing a column is already grouped, and
-    // stacked siblings never share a frame.
-    let tops = strip.all_columns();
-    // Only a column of its own can be a stray: pulling a window out of a stack
-    // or an existing tab group would break a grouping the user set up.
-    let strays = strip
-        .columns()
-        .filter_map(|column| match column {
-            Column::Single(entity) => Some(*entity),
-            Column::Stack(_) | Column::Tabs(_) | Column::Fullscren(_) => None,
-        })
-        .collect::<Vec<_>>();
-    // One accessibility round trip per app, not per window: this runs on a timer
-    // and the call crosses into the app.
+    // One accessibility round trip per candidate app, not for every app on the
+    // strip: this runs on a timer and the call crosses into the app.
     let mut ax_windows: EntityHashMap<Vec<WinID>> = EntityHashMap::default();
-    let columns = tops
-        .into_iter()
-        .filter_map(|entity| windows.get(entity).ok())
-        .map(
-            |(entity, window, Position(position), Bounds(bounds), child)| {
-                let app = child.parent();
-                let ax_window_ids = ax_windows.entry(app).or_insert_with(|| {
-                    apps.get(app)
-                        .map(|app| app.ax_window_ids())
-                        .unwrap_or_default()
-                });
-                (
-                    entity,
-                    app_shows_window(ax_window_ids, &on_screen, window.id()),
-                    *position,
-                    *bounds,
-                    app,
-                )
-            },
-        )
+    let showing = candidates
+        .iter()
+        .map(|candidate| {
+            let has_overlap = candidates
+                .iter()
+                .any(|other| candidate.shares_frame_with(other));
+            if !has_overlap {
+                return false;
+            }
+            let ax_window_ids = ax_windows.entry(candidate.app).or_insert_with(|| {
+                apps.get(candidate.app)
+                    .map(|app| app.ax_window_ids())
+                    .unwrap_or_default()
+            });
+            app_shows_window(ax_window_ids, &on_screen, candidate.window_id)
+        })
         .collect::<Vec<_>>();
 
     let mut regrouped = Vec::new();
-    for (hidden, showing, position, bounds, app) in &columns {
-        if *showing || regrouped.contains(hidden) || !strays.contains(hidden) {
+    for (idx, hidden) in candidates.iter().enumerate() {
+        if showing[idx] || regrouped.contains(&hidden.entity) || !hidden.is_single {
             continue;
         }
-        let Some((leader, ..)) = columns.iter().find(
-            |(
-                candidate,
-                candidate_showing,
-                candidate_position,
-                candidate_bounds,
-                candidate_app,
-            )| {
-                *candidate_showing
-                    && candidate != hidden
-                    && candidate_app == app
-                    && candidate_position.chebyshev_distance(*position) <= 1
-                    && candidate_bounds.chebyshev_distance(*bounds) <= 1
-            },
-        ) else {
+        let Some((leader_idx, _)) = candidates.iter().enumerate().find(|(cand_idx, candidate)| {
+            showing[*cand_idx] && hidden.shares_frame_with(candidate)
+        }) else {
             continue;
         };
+        let leader = candidates[leader_idx].entity;
 
-        debug!("stray native tab {hidden} folded into the column of {leader}");
+        debug!(
+            "stray native tab {} folded into the column of {leader}",
+            hidden.entity
+        );
         if strip
-            .convert_to_tabs(*leader, *hidden)
+            .convert_to_tabs(leader, hidden.entity)
             .inspect_err(|err| error!("Failed to convert to tabs: {err}"))
             .is_ok()
         {
-            regrouped.push(*hidden);
+            regrouped.push(hidden.entity);
         }
     }
 
     if let Some(leader) = regrouped.first() {
+        last_snapshot.clear();
         commands.reshuffle_around(*leader);
     }
 }
@@ -1623,11 +2093,16 @@ pub(crate) fn detect_tabbed_windows(
 
 /// Listens for focus events for unknown window IDs and attempts to auto-discover
 /// and manage them on the fly (e.g., when a user clicks an unmanaged tab or window).
+///
+/// Asks only the application that owns the window. This runs on the main
+/// thread, which also carries the input tap: asking every application in turn
+/// held each keystroke for as long as the unresponsive ones took to time out.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn auto_discover_unmanaged_focused_windows(
     mut messages: MessageReader<Event>,
     windows: Query<&Window>,
     apps: Query<&Application>,
+    window_manager: Res<WindowManager>,
     config: Res<Config>,
     mut cache: Local<HashSet<WinID>>,
     mut commands: Commands,
@@ -1648,26 +2123,32 @@ pub(crate) fn auto_discover_unmanaged_focused_windows(
 
         trace!("Focus event for unknown window id {window_id}; attempting on-the-fly discovery.");
 
-        let mut discovered = None;
-        let (frontmost, non_frontmost): (Vec<_>, Vec<_>) =
-            apps.iter().partition(|app| app.is_frontmost());
+        // Not cached: an owner that isn't known yet may be by the next focus.
+        let Some(owner) = window_manager.window_owner(window_id) else {
+            trace!("No owner for focused window {window_id}; skipping discovery.");
+            continue;
+        };
+        let Some(app) = apps.iter().find(|app| app.pid() == owner) else {
+            trace!(
+                "Focused window {window_id} belongs to unknown pid {owner}; skipping discovery."
+            );
+            continue;
+        };
 
-        for app in frontmost.into_iter().chain(non_frontmost) {
-            if let Some(window) = app.focused_window(&config)
-                && window.id() == window_id
-            {
+        let discovered = app
+            .focused_window(&config)
+            .filter(|window| window.id() == window_id)
+            .inspect(|_| {
                 debug!("Discovered unknown focused window {window_id} via focused_window.");
-                discovered = Some(window);
-                break;
-            }
-
-            let window_list = app.window_list(&config);
-            if let Some(window) = window_list.into_iter().find(|w| w.id() == window_id) {
+            })
+            .or_else(|| {
+                let window = app
+                    .window_list(&config)
+                    .into_iter()
+                    .find(|w| w.id() == window_id)?;
                 debug!("Discovered unknown focused window {window_id} via window_list scan.");
-                discovered = Some(window);
-                break;
-            }
-        }
+                Some(window)
+            });
 
         if let Some(window) = discovered {
             commands.trigger(SpawnWindowTrigger(vec![window]));
@@ -1676,6 +2157,112 @@ pub(crate) fn auto_discover_unmanaged_focused_windows(
                 "Failed to discover manageable window for focused ID {window_id}; caching as unmanageable."
             );
             cache.insert(window_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use std::sync::mpsc::channel;
+
+    use bevy::prelude::*;
+
+    use super::{gather_initial_processes, initialise_workspaces};
+    use crate::commands::Command;
+    use crate::config::Config;
+    use crate::events::Event;
+
+    /// Ctrl-C or SIGTERM while startup gathers processes reaches the startup
+    /// queue ahead of `ProcessesLoaded`. It must still stop the daemon.
+    #[test]
+    fn an_exit_during_startup_stops_the_daemon() {
+        let (sender, receiver) = channel();
+        sender
+            .send(Event::InitialConfig(
+                Config::defaults().expect("defaults should parse"),
+            ))
+            .expect("send initial config");
+        sender.send(Event::Exit).expect("send exit");
+        sender.send(Event::ProcessesLoaded).expect("send loaded");
+
+        let mut app = App::new();
+        app.insert_non_send(receiver);
+        app.add_systems(Startup, gather_initial_processes);
+        app.update();
+
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+    }
+
+    /// Ctrl-C / SIGTERM arriving before `InitialConfig` must keep draining
+    /// until `ProcessesLoaded` so `Config` is still inserted for chained
+    /// `Startup` systems like `initialise_workspaces`.
+    #[test]
+    fn exit_before_initial_config_still_provides_config_for_chained_startup() {
+        let (sender, receiver) = channel();
+        sender.send(Event::Exit).expect("send exit");
+        sender
+            .send(Event::InitialConfig(
+                Config::defaults().expect("defaults should parse"),
+            ))
+            .expect("send initial config");
+        sender.send(Event::ProcessesLoaded).expect("send loaded");
+
+        let mut app = App::new();
+        app.insert_non_send(receiver);
+        app.add_systems(
+            Startup,
+            (gather_initial_processes, initialise_workspaces).chain(),
+        );
+        app.update();
+
+        assert!(app.world().contains_resource::<Config>());
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+    }
+
+    #[test]
+    fn quit_command_and_disconnect_during_startup_stop_cleanly() {
+        // `paneru send-cmd quit` received ahead of `ProcessesLoaded`.
+        {
+            let (sender, receiver) = channel();
+            sender
+                .send(Event::Command {
+                    command: Command::Quit,
+                })
+                .expect("send quit");
+            sender
+                .send(Event::InitialConfig(
+                    Config::defaults().expect("defaults should parse"),
+                ))
+                .expect("send initial config");
+            sender.send(Event::ProcessesLoaded).expect("send loaded");
+
+            let mut app = App::new();
+            app.insert_non_send(receiver);
+            app.add_systems(
+                Startup,
+                (gather_initial_processes, initialise_workspaces).chain(),
+            );
+            app.update();
+
+            assert!(app.world().contains_resource::<Config>());
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+        }
+
+        // Channel disconnected before `InitialConfig` or `ProcessesLoaded`.
+        {
+            let (sender, receiver) = channel::<Event>();
+            drop(sender);
+
+            let mut app = App::new();
+            app.insert_non_send(receiver);
+            app.add_systems(
+                Startup,
+                (gather_initial_processes, initialise_workspaces).chain(),
+            );
+            app.update();
+
+            assert!(app.world().contains_resource::<Config>());
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
         }
     }
 }
@@ -1714,5 +2301,131 @@ mod tests {
         app.update();
 
         assert_eq!(tap_config.swipe_gesture_fingers(), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod pump_timeout_tests {
+    use super::{
+        LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS, LOOP_MAX_TIMEOUT_LOWPOWER_MS, LOOP_MAX_TIMEOUT_MS,
+        LOOP_TIMEOUT_STEP, next_pump_timeout,
+    };
+
+    /// Quiet passes from a reset until the timeout sits at `limit`.
+    fn passes_to_reach(limit: u32) -> usize {
+        let mut timeout = LOOP_TIMEOUT_STEP;
+        let mut passes = 0;
+        while timeout < limit {
+            timeout = next_pump_timeout(timeout, limit);
+            passes += 1;
+            assert!(passes < 100, "timeout never reached {limit}");
+        }
+        passes
+    }
+
+    #[test]
+    fn reaches_the_idle_cap_within_a_couple_of_seconds() {
+        assert_eq!(passes_to_reach(LOOP_MAX_TIMEOUT_MS), 16);
+        let mut timeout = LOOP_TIMEOUT_STEP;
+        let mut waited = 0;
+        while timeout < LOOP_MAX_TIMEOUT_MS {
+            waited += timeout;
+            timeout = next_pump_timeout(timeout, LOOP_MAX_TIMEOUT_MS);
+        }
+        assert!(waited < 2000, "took {waited} ms to reach the cap");
+    }
+
+    #[test]
+    fn reaches_the_low_power_cap() {
+        assert!(passes_to_reach(LOOP_MAX_TIMEOUT_LOWPOWER_MS) < 25);
+    }
+
+    #[test]
+    fn holds_at_the_cap() {
+        assert_eq!(
+            next_pump_timeout(LOOP_MAX_TIMEOUT_MS, LOOP_MAX_TIMEOUT_MS),
+            LOOP_MAX_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn clamps_to_a_lower_limit_when_a_frame_starts() {
+        assert_eq!(
+            next_pump_timeout(LOOP_MAX_TIMEOUT_MS, LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS),
+            LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS
+        );
+    }
+
+    #[test]
+    fn always_grows_by_at_least_one_step_below_the_cap() {
+        for timeout in 0..LOOP_MAX_TIMEOUT_MS {
+            assert!(next_pump_timeout(timeout, LOOP_MAX_TIMEOUT_MS) > timeout);
+        }
+    }
+
+    /// The wait after a quiet stretch stays a bounded fraction of the time
+    /// already spent idle, so a timer armed by the event that reset the pump
+    /// fires at most about half its delay late.
+    #[test]
+    fn wait_stays_proportional_to_idle_time() {
+        let mut timeout = LOOP_TIMEOUT_STEP;
+        let mut idle = 0;
+        while timeout < LOOP_MAX_TIMEOUT_MS {
+            idle += timeout;
+            timeout = next_pump_timeout(timeout, LOOP_MAX_TIMEOUT_MS);
+            if idle >= 10 {
+                assert!(timeout <= idle, "waiting {timeout} ms after {idle} ms idle");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::{AnimationProgress, ease_out_factor};
+    use bevy::math::IVec2;
+
+    #[test]
+    fn subpixel_steps_accumulate_and_finish_even_at_short_event_intervals() {
+        // The old rounded recurrence stopped 31 pixels short at this rate.
+        for delta in [0.001, 1.0 / 60.0, 1.0 / 120.0] {
+            let mut progress = AnimationProgress::default();
+            let mut current = IVec2::new(100, 200);
+            let target = IVec2::new(140, 220);
+            let mut finished = false;
+            let mut elapsed = 0.0;
+            while elapsed < 1.0 && !finished {
+                (current, finished) = progress.step(
+                    current,
+                    target,
+                    ease_out_factor(16.0, delta),
+                    elapsed == 0.0,
+                );
+                elapsed += delta;
+            }
+            assert!(finished, "animation stalled with delta {delta}");
+            assert_eq!(current, target);
+        }
+    }
+
+    #[test]
+    fn fractional_progress_does_not_override_external_moves_or_new_animations() {
+        let mut progress = AnimationProgress::default();
+        progress.step(IVec2::ZERO, IVec2::splat(100), 0.25, true);
+        assert_eq!(
+            progress
+                .step(IVec2::splat(200), IVec2::splat(300), 0.5, false)
+                .0,
+            IVec2::splat(250),
+        );
+        // A marker removed and re-added starts at the written pixel, even
+        // when it happens to equal the preceding animation's last write.
+        progress.step(IVec2::ZERO, IVec2::splat(100), 0.254, true);
+        assert_eq!(
+            progress
+                .step(IVec2::splat(25), IVec2::splat(100), 0.0, true)
+                .0,
+            IVec2::splat(25),
+        );
     }
 }
